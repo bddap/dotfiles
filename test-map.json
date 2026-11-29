@@ -36,6 +36,7 @@
         "nix/nixos/steam.nix",
         "nix/nixos/nvidia.nix",
         "nix/nixos/laptop-test.nix",
+        "nix/nixos/ledmatrix.nix",
         "nix/nix/default.nix",
         "nix/nix/sources.json"
       ],
