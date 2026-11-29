@@ -3,6 +3,7 @@ import io
 import json
 import os
 import pty
+import random
 import re
 import runpy
 import select
@@ -39,6 +40,10 @@ def unpack(packed: bytes) -> list[int]:
 
 def solid(value: float) -> str:
     return f"def frame(t):\n    return [[{value}] * 9 for _ in range(34)]\n"
+
+
+def rows(img: list[float]) -> list[list[float]]:
+    return [img[y * ledmatrix.WIDTH : (y + 1) * ledmatrix.WIDTH] for y in range(ledmatrix.HEIGHT)]
 
 
 def codes_of(value: float) -> list[int]:
@@ -218,27 +223,46 @@ class DefaultFrame(Quiet):
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.dir)}):
             self.assertEqual(ledmatrixd.frame_path(), self.dir / "ledmatrix" / "frame.py")
 
-    def test_draws_the_firmware_repo_animations(self) -> None:
-        animate = runpy.run_path(str(FIRMWARE / "examples" / "animate.py"))
-        default = runpy.run_path(str(ledmatrixd.DEFAULT_FRAME))
-        for name in ("tree", "potion"):
-            for t in (0.0, 1.7, 33.3):
-                ours: Callable[[float], list[float]] = default[name]
-                theirs: Callable[[float], list[float]] = animate[name]
-                self.assertEqual(ours(t), theirs(t), f"{name} at {t}")
-        frame: Callable[[float], list[list[float]]] = default["frame"]
-        frame.__globals__["current"] = "tree"
+    def test_rotates_through_every_firmware_animation_and_each_decodes_on_the_module(self) -> None:
+        loaded = 5000.0
+        seeded = random.Random
+        source = ledmatrixd.FrameFile(self.path)
+        with mock.patch("random.Random", side_effect=lambda *seed: seeded(*(seed or (1,)))):
+            source.poll(loaded)
+        module = FakeModule()
+        self.addCleanup(module.close)
+        panel = ledmatrix.Link(module.path, ledmatrix.MIDI)
+        self.addCleanup(panel.close)
+        every: float = runpy.run_path(str(ledmatrixd.DEFAULT_FRAME))["SWITCH_EVERY"]
 
-        def rows(name: str, t: float) -> list[list[float]]:
-            img: list[float] = animate[name](t)
-            return [img[y * 9 : y * 9 + 9] for y in range(34)]
+        def image(name: str, t: float) -> list[int]:
+            return ledmatrix.to_codes(rows(animate.ANIMATIONS[name](t - loaded)))
 
-        self.assertEqual(frame(100.0), rows("tree", 100.0))
-        self.assertEqual(frame(159.0), rows("tree", 159.0))
-        self.assertEqual(frame(160.0), rows("tree", 160.0))
-        fading = frame(162.0)
-        self.assertNotIn(fading, (rows("tree", 162.0), rows("potion", 162.0)))
-        self.assertEqual(frame(165.0), rows("potion", 165.0))
+        shown: list[str] = []
+        sent: list[list[int]] = []
+        for k in range(12):
+            t = loaded + k * every
+            if k:
+                source.codes(t)
+                fading = source.codes(t + 2.0)
+                assert fading is not None
+                old, new = image(shown[-1], t + 2.0), [image(n, t + 2.0) for n in animate.ANIMATIONS]
+                self.assertNotIn(fading, new)
+                self.assertTrue(
+                    any(all(min(a, b) - 1 <= c <= max(a, b) + 1 for a, b, c in zip(old, n, fading)) for n in new)
+                )
+            codes = source.codes(t + every / 2)
+            assert codes is not None
+            matches = [n for n in animate.ANIMATIONS if codes == image(n, t + every / 2)]
+            self.assertEqual(len(matches), 1, f"at {t + every / 2}")
+            shown.append(matches[0])
+            panel.draw(codes)
+            sent.append(codes)
+        self.assertEqual(set(shown), {"tree", "potion", "silhouette"})
+        self.assertEqual(set(shown), set(animate.ANIMATIONS))
+        self.assertTrue(all(a != b for a, b in zip(shown, shown[1:])))
+        self.assertTrue(until(lambda: len(module.draws) == len(sent)))
+        self.assertEqual(module.draws, sent)
 
 
 class HotSwap(Quiet):
