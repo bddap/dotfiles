@@ -6,6 +6,11 @@
       "why": "The derivation's check phase runs mypy --strict and the unit tests"
     },
     {
+      "paths": ["nix/nix/ledmatrix/**"],
+      "tests": ["nix-build nix/nix/default.nix -A bddap.ledmatrix --no-out-link"],
+      "why": "The firmware builds at its pin, and the check phase runs mypy --strict and the unit tests against that pin's vectors"
+    },
+    {
       "paths": ["nix/nix/glacritty.nix"],
       "tests": ["nix-build --no-out-link nix/nix/default.nix -A bddap.glacritty"],
       "why": "The package builds the pinned fork and runs its test suite"
