@@ -148,13 +148,12 @@ in {
   # Pins stateful-data defaults from the first install — don't bump.
   system.stateVersion = "23.11";
 
-  services.udev.extraRules = ''
-    # Framework Laptop 16 - LED Matrix
-    SUBSYSTEMS=="usb", ATTRS{idVendor}=="32ac", ATTRS{idProduct}=="0020", MODE="0660", TAG+="uaccess"
-
-    # # Framework Laptop 16 - LED Matrix (CDC ACM serial)
-    # SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="32ac", ATTRS{idProduct}=="0020", MODE="0660", TAG+="uaccess"
-
-  '';
+  # Framework Laptop 16 LED Matrix, its serial port included. uaccess only takes effect
+  # in a rules file ordered before systemd's 73-seat-late.rules; extraRules land in 99.
+  services.udev.packages = [
+    (pkgs.writeTextDir "lib/udev/rules.d/70-ledmatrix.rules" ''
+      SUBSYSTEMS=="usb", ATTRS{idVendor}=="32ac", ATTRS{idProduct}=="0020", MODE="0660", TAG+="uaccess"
+    '')
+  ];
 
 }

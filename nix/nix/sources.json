@@ -35,6 +35,18 @@
         "url": "https://github.com/bddap-bot/glacritty/archive/3fc59fe0bd23e137f524541c73ef4124b931d7e8.tar.gz",
         "url_template": "https://github.com/<owner>/<repo>/archive/<rev>.tar.gz"
     },
+    "ledmatrix-firmware": {
+        "branch": "main",
+        "description": "Replacement firmware for the Framework Laptop 16 LED Matrix",
+        "homepage": "",
+        "owner": "bddap-bot",
+        "repo": "ledmatrix-firmware",
+        "rev": "54e9f92bc7c039cc0ab8ef8e0925d8ee523763cf",
+        "sha256": "1rf92ra4rfaakazqkqbn3j3kz5ljbsajhbv6nmnmkxxpq9pj03xz",
+        "type": "tarball",
+        "url": "https://github.com/bddap-bot/ledmatrix-firmware/archive/54e9f92bc7c039cc0ab8ef8e0925d8ee523763cf.tar.gz",
+        "url_template": "https://github.com/<owner>/<repo>/archive/<rev>.tar.gz"
+    },
     "nixos-hardware": {
         "branch": "master",
         "description": "A collection of NixOS modules covering hardware quirks.",

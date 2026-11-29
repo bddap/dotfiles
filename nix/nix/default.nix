@@ -15,6 +15,8 @@ let
       codex = import ./codex.nix final;
       tts-read = import ./tts-read final;
       glacritty = final.callPackage ./glacritty.nix { };
+      ledmatrix-firmware = final.callPackage ./ledmatrix/firmware.nix { };
+      ledmatrix = final.callPackage ./ledmatrix { };
       inherit (import ./zellij.nix final) zellij zellij-spiral;
     };
   };
