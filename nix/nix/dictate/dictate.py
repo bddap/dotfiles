@@ -81,22 +81,22 @@ def main() -> None:
     # The shell commits every line of stdout to the focused window, so nothing else may write there.
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     recognizer = load()
-    utterances: queue.Queue[bytes] = queue.Queue()
+    utterances: queue.Queue[tuple[str, bytes]] = queue.Queue()
 
     def transcribe_in_order() -> None:
         while True:
-            text = transcribe(recognizer, utterances.get())
-            if text:
-                print(text, file=transcripts, flush=True)
+            utterance, audio = utterances.get()
+            print(utterance, transcribe(recognizer, audio), file=transcripts, flush=True)
 
     threading.excepthook = exit_on_thread_error
     threading.Thread(target=transcribe_in_order, daemon=True).start()
     recording: Recording | None = None
-    for event in sys.stdin:
-        if event == "press\n" and recording is None:
+    for line in sys.stdin:
+        event, utterance = line.split()
+        if event == "press":
             recording = Recording()
-        elif event == "release\n" and recording is not None:
-            utterances.put(recording.stop())
+        elif event == "release" and recording is not None:
+            utterances.put((utterance, recording.stop()))
             recording = None
     if recording is not None:
         recording.stop()
