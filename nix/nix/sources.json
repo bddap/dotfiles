@@ -41,10 +41,10 @@
         "homepage": "",
         "owner": "bddap-bot",
         "repo": "ledmatrix-firmware",
-        "rev": "54e9f92bc7c039cc0ab8ef8e0925d8ee523763cf",
-        "sha256": "1rf92ra4rfaakazqkqbn3j3kz5ljbsajhbv6nmnmkxxpq9pj03xz",
+        "rev": "0eb39a8b237cb78ed7021b2a36a5dc531403b17e",
+        "sha256": "1f5bb274d0qlg5ddhmx59q02hh930chmph9pz9lwq6a2if4wrsp1",
         "type": "tarball",
-        "url": "https://github.com/bddap-bot/ledmatrix-firmware/archive/54e9f92bc7c039cc0ab8ef8e0925d8ee523763cf.tar.gz",
+        "url": "https://github.com/bddap-bot/ledmatrix-firmware/archive/0eb39a8b237cb78ed7021b2a36a5dc531403b17e.tar.gz",
         "url_template": "https://github.com/<owner>/<repo>/archive/<rev>.tar.gz"
     },
     "nixos-hardware": {
