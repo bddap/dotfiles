@@ -14,7 +14,7 @@ from typing import Any
 
 import ledmatrix
 
-FPS = 30
+FPS = ledmatrix.FPS
 RECONNECT_EVERY = 1.0
 WAKE_EVERY = 0.25
 DEFAULT_FRAME = Path(__file__).resolve().with_name("default_frame.py")

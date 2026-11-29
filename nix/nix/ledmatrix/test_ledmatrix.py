@@ -10,6 +10,7 @@ import select
 import tempfile
 import threading
 import time
+import tomllib
 import tty
 import unittest
 from collections.abc import Callable, Iterator
@@ -27,15 +28,15 @@ VECTORS: dict[str, Any] = json.loads((FIRMWARE / "web" / "vectors.json").read_te
 DRAW = bytes.fromhex(VECTORS["commands"]["draw"]["message"])[:1]
 GET_VERSION = bytes.fromhex(VECTORS["commands"]["get_version"]["message"])[0]
 PIXELS = ledmatrix.WIDTH * ledmatrix.HEIGHT
-BITS: int = animate.BITS
-MAX_CODE = (1 << BITS) - 1
+MAX_CODE = 255
 BLANK = [0] * PIXELS
 
 
-def unpack(packed: bytes) -> list[int]:
-    bits = int.from_bytes(packed, "big")
-    total = len(packed) * 8
-    return [(bits >> (total - (i + 1) * BITS)) & MAX_CODE for i in range(PIXELS)]
+def from_sysex(body: bytes) -> bytes:
+    out = bytearray()
+    for i in range(0, len(body), 8):
+        out.extend(b | (((body[i] >> j) & 1) << 7) for j, b in enumerate(body[i + 1 : i + 8]))
+    return bytes(out)
 
 
 def solid(value: float) -> str:
@@ -50,23 +51,16 @@ def codes_of(value: float) -> list[int]:
     return [round(value * MAX_CODE)] * PIXELS
 
 
-def from_sysex(body: bytes) -> bytes:
-    out = bytearray()
-    for i in range(0, len(body), 8):
-        out.extend(b | (((body[i] >> j) & 1) << 7) for j, b in enumerate(body[i + 1 : i + 8]))
-    return bytes(out)
-
-
 class FakeModule:
     """A pty standing in for the module: SysEx for its MIDI port, which never answers, or
-    LM frames for its serial port, which answers get-version."""
+    LM frames for its serial port, which answers get-version unless `bits` is None."""
 
-    def __init__(self, serial: bool = False, bits: int = BITS) -> None:
+    def __init__(self, serial: bool = False, bits: int | None = 8) -> None:
         self.master, self.slave = pty.openpty()
         tty.setraw(self.slave)
         self.path = os.ttyname(self.slave)
         self.serial = serial
-        self.version = bytes([GET_VERSION, 0, 3, 0, 0, bits])
+        self.version = None if bits is None else bytes([GET_VERSION, 0, 4, 0, 0, bits])
         self.draws: list[list[int]] = []
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
@@ -95,10 +89,10 @@ class FakeModule:
                 return
             found, stream = self.messages(stream)
             for message in found:
-                if message == bytes([GET_VERSION]) and self.serial:
+                if message == bytes([GET_VERSION]) and self.serial and self.version is not None:
                     os.write(self.master, animate.serial_frame(self.version))
-                elif message[:1] == DRAW:
-                    self.draws.append(unpack(message[1:]))
+                elif message[:1] == DRAW and len(message) == 1 + PIXELS:
+                    self.draws.append(list(message[1:]))
 
     def close(self) -> None:
         os.close(self.slave)
@@ -170,7 +164,7 @@ class Encoding(unittest.TestCase):
         self.assertEqual(message.hex(), draw["message"])
         self.assertEqual(ledmatrix.MIDI.upstream.frame(message).hex(), draw["sysex"])
         self.assertEqual(ledmatrix.SERIAL.upstream.frame(message).hex(), draw["serial"])
-        self.assertEqual(unpack(message[1:]), codes)
+        self.assertEqual(list(message[1:]), codes)
         self.assertEqual(from_sysex(bytes.fromhex(draw["sysex"])[2:-1]), message)
 
     def test_images_must_be_34_rows_of_9(self) -> None:
@@ -182,6 +176,10 @@ class Encoding(unittest.TestCase):
 
 
 class Discovery(unittest.TestCase):
+    def test_the_oldest_firmware_drawn_on_is_the_pinned_one(self) -> None:
+        version = tomllib.loads((FIRMWARE / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        self.assertEqual(ledmatrix.FIRMWARE, tuple(int(p) for p in version.split(".")))
+
     def test_finds_midi_before_serial_and_skips_other_devices(self) -> None:
         sysfs = Path(tempfile.mkdtemp())
         for usb, ids in (("1-1", ("32ac", "0020")), ("1-2", ("046d", "c52b"))):
@@ -366,7 +364,7 @@ class Daemon(Quiet):
         self.write(
             "def frame(t):\n"
             "    step = min(int(t * 20), 31)\n"
-            "    return [[((x + y + step) % 32) / 31 for x in range(9)] for y in range(34)]\n"
+            "    return [[((x + y + step) % 256) / 255 for x in range(9)] for y in range(34)]\n"
         )
         with self.run_daemon() as stop:
             self.assertTrue(until(lambda: self.module.draws[-1:] != [] and self.module.draws[-1][0] == 31))
@@ -375,7 +373,7 @@ class Daemon(Quiet):
         frames = self.module.draws[:-1]
         for codes in frames:
             step = codes[0]
-            self.assertEqual(codes, [(x + y + step) % 32 for y in range(34) for x in range(9)])
+            self.assertEqual(codes, [(x + y + step) % 256 for y in range(34) for x in range(9)])
         self.assertGreater(len(frames), 10)
         self.assertEqual(len({tuple(c) for c in frames}), len(frames))
 
@@ -419,7 +417,7 @@ class Daemon(Quiet):
         self.assertIn("Input/output error", self.log.getvalue())
 
     def test_falls_back_to_a_serial_port_that_answers_as_this_firmware(self) -> None:
-        stock = FakeModule(serial=True, bits=8)
+        stock = FakeModule(serial=True, bits=None)
         good = FakeModule(serial=True)
         self.addCleanup(stock.close)
         self.addCleanup(good.close)
@@ -433,6 +431,47 @@ class Daemon(Quiet):
         log = self.log.getvalue()
         self.assertIn(f"drawing on {good.path} over serial", log)
         self.assertNotIn("waiting", log)
+
+    def test_older_firmware_is_reported_once_with_the_fix_and_not_drawn_on(self) -> None:
+        for transport in (ledmatrix.MIDI, ledmatrix.SERIAL):
+            with self.subTest(transport.name):
+                self.log.seek(0)
+                self.log.truncate()
+                older = FakeModule(serial=transport is ledmatrix.SERIAL)
+                self.addCleanup(older.close)
+                self.write(solid(0.5))
+                calls: list[int] = []
+
+                def discover() -> Found:
+                    calls.append(1)
+                    return [(older.path, transport)]
+
+                with mock.patch.object(ledmatrix, "firmware_of", return_value=(0, 3, 0)), mock.patch.object(
+                    ledmatrixd, "RECONNECT_EVERY", 0.01
+                ), daemon(ledmatrixd.FrameFile(self.path), discover):
+                    self.assertTrue(until(lambda: len(calls) > 5))
+                self.assertEqual(older.draws, [])
+                log = self.log.getvalue()
+                self.assertEqual(log.count("run ledmatrix-flash"), 1, log)
+                self.assertIn(f"{older.path}: firmware 0.3.0 is older than the ", log)
+
+    def test_reads_the_firmware_version_from_the_usb_device_of_the_node(self) -> None:
+        module = FakeModule()
+        self.addCleanup(module.close)
+        rdev = os.stat(module.path).st_rdev
+        sysfs = Path(tempfile.mkdtemp())
+        usb = sysfs / "devices" / "usb1" / "1-1"
+        node = usb / "1-1:1.2" / "sound" / "card2" / "midiC2D0"
+        node.mkdir(parents=True)
+        (sysfs / "dev" / "char").mkdir(parents=True)
+        (sysfs / "dev" / "char" / f"{os.major(rdev)}:{os.minor(rdev)}").symlink_to(node)
+        (usb.parent / "idVendor").write_text("1d6b\n")
+        (usb.parent / "bcdDevice").write_text("0618\n")
+        (usb / "idVendor").write_text("32ac\n")
+        self.assertIsNone(ledmatrix.firmware_of(module.path, str(sysfs)))
+        (usb / "bcdDevice").write_text("0123\n")
+        self.assertEqual(ledmatrix.firmware_of(module.path, str(sysfs)), (1, 2, 3))
+        self.assertEqual(ledmatrix.firmware_of(module.path, "/nonexistent"), None)
 
     def test_a_busy_or_missing_port_is_reported(self) -> None:
         self.write(solid(0.5))

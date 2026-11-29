@@ -4,12 +4,15 @@ import termios
 import tty
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import animate
 
 WIDTH: int = animate.WIDTH
 HEIGHT: int = animate.HEIGHT
+FPS: int = animate.FPS
+FIRMWARE = tuple(int(part) for part in "@firmware_version@".split("."))
 STOCK_BOOTLOADER_RESET = b"\x32\xac\x02\x00"
 
 
@@ -18,6 +21,19 @@ def to_codes(image: Sequence[Sequence[float]]) -> list[int]:
         shape = f"{len(image)} rows of {sorted({len(row) for row in image})}"
         raise ValueError(f"expected {HEIGHT} rows of {WIDTH} values, got {shape}")
     return list(animate.to_codes([float(v) for row in image for v in row]))
+
+
+def firmware_of(path: str, sysfs: str = "/sys") -> tuple[int, int, int] | None:
+    """The module's bcdDevice, which the firmware sets from its version: readable without
+    opening the port, where a MIDI reply would need the input side a MIDI bridge holds."""
+    rdev = os.stat(path).st_rdev
+    device = Path(os.path.realpath(f"{sysfs}/dev/char/{os.major(rdev)}:{os.minor(rdev)}"))
+    usb = next((p for p in (device, *device.parents) if (p / "idVendor").exists()), None)
+    try:
+        bcd = int((usb / "bcdDevice").read_text(), 16) if usb else None
+    except (OSError, ValueError):
+        return None
+    return None if bcd is None else (bcd >> 8, (bcd >> 4) & 0xF, bcd & 0xF)
 
 
 def write_all(fd: int, data: bytes) -> None:
@@ -61,6 +77,10 @@ class Link:
     def __init__(self, path: str, transport: Transport) -> None:
         self.path = path
         self.transport = transport
+        found = firmware_of(path)
+        if found is not None and found < FIRMWARE:
+            have, want = (".".join(map(str, v)) for v in (found, FIRMWARE))
+            raise OSError(f"firmware {have} is older than the {want} this draws for; run ledmatrix-flash")
         self.fd = transport.open(path)
         st = os.fstat(self.fd)
         self.node = st.st_ino, st.st_rdev
