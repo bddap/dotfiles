@@ -5,6 +5,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,7 +16,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gdk, Gio, GLib, GObject, Gst, Gtk
 
-from engine import Engine
+if TYPE_CHECKING:
+    from engine import Engine
 
 SAMPLE_RATE = 24000
 DEFAULT_SPEED = 2.0
@@ -80,7 +82,7 @@ def locate(
 
 
 class Player:
-    def __init__(self, engine: Engine, text: str, speed: float, on_done: Callable[[str | None], None]) -> None:
+    def __init__(self, engine: "Engine", text: str, speed: float, on_done: Callable[[str | None], None]) -> None:
         self.engine, self.text, self.speed, self.on_done = engine, text, speed, on_done
         self.spans = sentence_spans(text)
         self.chunks: list[Audio | None] = [None] * len(self.spans)
@@ -374,7 +376,7 @@ class Window(Gtk.ApplicationWindow):
 class App(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(application_id=APP_ID)
-        self.engine: Engine | None = None
+        self.engine: "Engine | None" = None
         self.failure: str | None = None
         self.window: Window | None = None
 
@@ -387,15 +389,18 @@ class App(Gtk.Application):
     def _load_engine(self) -> None:
         try:
             import torch
+            from engine import Engine
 
             torch.set_num_threads(max(1, min(8, (os.cpu_count() or 2) // 2)))
             engine = Engine()
+            if engine.sample_rate != SAMPLE_RATE:
+                raise RuntimeError(f"engine emits {engine.sample_rate} Hz, the player plays {SAMPLE_RATE} Hz")
         except Exception:
             GLib.idle_add(self._engine_loaded, None, traceback.format_exc())
             return
         GLib.idle_add(self._engine_loaded, engine, None)
 
-    def _engine_loaded(self, engine: Engine | None, failure: str | None) -> bool:
+    def _engine_loaded(self, engine: "Engine | None", failure: str | None) -> bool:
         self.engine, self.failure = engine, failure
         if self.window:
             self.window.engine_changed()

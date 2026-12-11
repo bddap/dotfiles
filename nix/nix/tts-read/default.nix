@@ -27,7 +27,7 @@ let
       inherit hash;
     };
 
-  # Streaming synthesis needs only pocket-tts; the rest serve its text normalizer, voice designer and 48 kHz upsampler.
+  # velvet_tts imports llama-cpp and huggingface-hub at package import; the removed packages serve only its voice designer and text normalizer, which tts-read never calls.
   velvet-tts = ps:
     ps.buildPythonPackage {
       pname = "velvet-tts";

@@ -121,7 +121,7 @@ class Synthesis(unittest.TestCase):
 
     def test_sentence_becomes_mono_audio_at_the_player_rate(self) -> None:
         audio = self.engine.synth("The quick brown fox jumps over the lazy dog.")
-        self.assertEqual((audio.ndim, audio.dtype), (1, np.float32))
+        self.assertEqual((self.engine.sample_rate, audio.ndim, audio.dtype), (tts_read.SAMPLE_RATE, 1, np.float32))
         self.assertGreater(len(audio) / tts_read.SAMPLE_RATE, 1.0)
         self.assertLess(len(audio) / tts_read.SAMPLE_RATE, 6.0)
         self.assertGreater(float(np.abs(audio).max()), 0.05)
