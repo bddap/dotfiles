@@ -1,9 +1,9 @@
 {
   "rules": [
     {
-      "paths": ["nix/nix/tts-read/*.py"],
+      "paths": ["nix/nix/tts-read/**"],
       "tests": ["nix-build nix/nix/default.nix -A bddap.tts-read --no-out-link"],
-      "why": "The derivation's check phase runs mypy --strict and the unit tests"
+      "why": "The derivation builds the selected engine, and its check phase runs mypy --strict and the unit tests"
     },
     {
       "paths": ["nix/nix/ledmatrix/**"],

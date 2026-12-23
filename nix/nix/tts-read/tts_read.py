@@ -4,11 +4,11 @@ import re
 import sys
 import threading
 import traceback
-from collections.abc import Callable, Iterable, Sequence
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
-from numpy.typing import ArrayLike, NDArray
+from numpy.typing import NDArray
 import gi
 
 gi.require_version("Gdk", "4.0")
@@ -17,12 +17,8 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gdk, Gio, GLib, GObject, Gst, Gtk
 
 if TYPE_CHECKING:
-    from kokoro.pipeline import KPipeline
+    from engine import Engine
 
-KOKORO_REPO = "hexgrad/Kokoro-82M"
-KOKORO_CONFIG = "@kokoro_config@"
-KOKORO_MODEL = "@kokoro_model@"
-VOICE = "@kokoro_voice@"
 SAMPLE_RATE = 24000
 DEFAULT_SPEED = 2.0
 APP_ID = "app.tts_read"
@@ -31,28 +27,10 @@ WINDOW = SAMPLE_RATE * 30 // 1000
 SEARCH = SAMPLE_RATE * 10 // 1000
 
 Span = tuple[int, int]
-Word = tuple[int, int, float, float]
 Audio = NDArray[np.float32]
-Chunk = tuple[Audio, list[Word]]
 Highlight = Span | None
 
-EMPTY_CHUNK: Chunk = (np.zeros(0, np.float32), [])
-
-
-class Token(Protocol):
-    @property
-    def text(self) -> str: ...
-    @property
-    def start_ts(self) -> float | None: ...
-    @property
-    def end_ts(self) -> float | None: ...
-
-
-class Result(Protocol):
-    @property
-    def tokens(self) -> Sequence[Token] | None: ...
-    @property
-    def audio(self) -> ArrayLike | None: ...
+EMPTY_AUDIO: Audio = np.zeros(0, np.float32)
 
 
 def sentence_spans(text: str) -> list[Span]:
@@ -61,25 +39,6 @@ def sentence_spans(text: str) -> list[Span]:
         for m in re.finditer(r"\S.*?(?:[.!?]+[\"”’)\]]*(?=\s|$)|$)", line.group()):
             spans.append((line.start() + m.start(), line.start() + m.end()))
     return spans
-
-
-def collect(results: Iterable[Result], text: str) -> Chunk:
-    audio: list[Audio] = []
-    words: list[Word] = []
-    offset, cursor = 0.0, 0
-    for r in results:
-        for t in r.tokens or []:
-            if t.start_ts is None or t.end_ts is None or not any(c.isalnum() for c in t.text):
-                continue
-            at = text.find(t.text, cursor)
-            if at < 0:
-                continue
-            cursor = at + len(t.text)
-            words.append((at, cursor, offset + t.start_ts, offset + t.end_ts))
-        chunk = np.asarray(r.audio, dtype=np.float32)
-        audio.append(chunk)
-        offset += len(chunk) / SAMPLE_RATE
-    return (np.concatenate(audio) if audio else np.zeros(0, np.float32)), words
 
 
 def stretch(audio: Audio, speed: float) -> Audio:
@@ -108,7 +67,7 @@ def stretch(audio: Audio, speed: float) -> Audio:
 
 
 def locate(
-    t: int, origin: int, spans: Sequence[Span], starts: dict[int, int], chunks: Sequence[Chunk | None], speed: float
+    t: int, origin: int, spans: Sequence[Span], starts: dict[int, int], chunks: Sequence[Audio | None], speed: float
 ) -> tuple[float, Highlight]:
     for j in range(origin, len(spans)):
         start = starts.get(j)
@@ -116,36 +75,17 @@ def locate(
             return j, None
         chunk = chunks[j]
         assert chunk is not None
-        audio, words = chunk
-        duration = int(len(audio) / speed) * Gst.SECOND // SAMPLE_RATE
+        duration = int(len(chunk) / speed) * Gst.SECOND // SAMPLE_RATE
         if t < start + duration:
-            s = (t - start) / Gst.SECOND * speed
-            a = spans[j][0]
-            word = next(((a + w0, a + w1) for w0, w1, t0, t1 in words if t0 <= s < t1), None)
-            return j + (t - start) / duration, word
+            return j + (t - start) / duration, spans[j]
     return len(spans), None
 
 
-class Engine:
-    def __init__(self) -> None:
-        import torch
-        from kokoro.model import KModel
-        from kokoro.pipeline import KPipeline
-
-        torch.set_num_threads(max(1, min(8, (os.cpu_count() or 2) // 2)))
-        model = KModel(repo_id=KOKORO_REPO, config=KOKORO_CONFIG, model=KOKORO_MODEL).eval()
-        self.pipeline: KPipeline = KPipeline(lang_code="a", repo_id=KOKORO_REPO, model=model)
-        self.pipeline.load_voice(VOICE)
-
-    def synth(self, text: str) -> Chunk:
-        return collect(self.pipeline(text, voice=VOICE), text)
-
-
 class Player:
-    def __init__(self, engine: Engine, text: str, speed: float, on_done: Callable[[str | None], None]) -> None:
+    def __init__(self, engine: "Engine", text: str, speed: float, on_done: Callable[[str | None], None]) -> None:
         self.engine, self.text, self.speed, self.on_done = engine, text, speed, on_done
         self.spans = sentence_spans(text)
-        self.chunks: list[Chunk | None] = [None] * len(self.spans)
+        self.chunks: list[Audio | None] = [None] * len(self.spans)
         self.lock = threading.Lock()
         self.generation = 0
         self.playing = self.done = False
@@ -174,7 +114,7 @@ class Player:
         self.pipeline.set_state(Gst.State.NULL)
         with self.lock:
             self.generation += 1
-            self.chunks = [None if c is EMPTY_CHUNK else c for c in self.chunks]
+            self.chunks = [None if c is EMPTY_AUDIO else c for c in self.chunks]
             self.origin = self.next_push = max(0, min(sentence, len(self.spans) - 1))
             self.starts = {}
             self.pushed_ns = 0
@@ -204,7 +144,7 @@ class Player:
                 chunk = self.engine.synth(self.text[a:b])
             except Exception:
                 traceback.print_exc()
-                chunk = EMPTY_CHUNK
+                chunk = EMPTY_AUDIO
             with self.lock:
                 if generation != self.generation:
                     return
@@ -221,7 +161,7 @@ class Player:
                 if chunk is None:
                     data = SILENCE
                 else:
-                    data = stretch(chunk[0], self.speed).tobytes()
+                    data = stretch(chunk, self.speed).tobytes()
                     self.starts[self.next_push] = self.pushed_ns
                     self.next_push += 1
             buf = Gst.Buffer.new_wrapped(data)
@@ -420,13 +360,13 @@ class Window(Gtk.ApplicationWindow):
 
     def _tick(self, widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
         if self.player:
-            pos, word = self.player.position()
+            pos, sentence = self.player.position()
             self.progress.set_fraction(pos / len(self.player.spans))
-            if word != self.lit:
-                self.lit = word
+            if sentence != self.lit:
+                self.lit = sentence
                 self.buffer.remove_tag(self.tag, self.buffer.get_start_iter(), self.buffer.get_end_iter())
-                if word:
-                    a, b = (self.buffer.get_iter_at_offset(i) for i in word)
+                if sentence:
+                    a, b = (self.buffer.get_iter_at_offset(i) for i in sentence)
                     self.buffer.apply_tag(self.tag, a, b)
                     self.buffer.move_mark(self.mark, a)
                     self.view.scroll_mark_onscreen(self.mark)
@@ -436,7 +376,7 @@ class Window(Gtk.ApplicationWindow):
 class App(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(application_id=APP_ID)
-        self.engine: Engine | None = None
+        self.engine: "Engine | None" = None
         self.failure: str | None = None
         self.window: Window | None = None
 
@@ -448,13 +388,19 @@ class App(Gtk.Application):
 
     def _load_engine(self) -> None:
         try:
+            import torch
+            from engine import Engine
+
+            torch.set_num_threads(max(1, min(8, (os.cpu_count() or 2) // 2)))
             engine = Engine()
+            if engine.sample_rate != SAMPLE_RATE:
+                raise RuntimeError(f"engine emits {engine.sample_rate} Hz, the player plays {SAMPLE_RATE} Hz")
         except Exception:
             GLib.idle_add(self._engine_loaded, None, traceback.format_exc())
             return
         GLib.idle_add(self._engine_loaded, engine, None)
 
-    def _engine_loaded(self, engine: Engine | None, failure: str | None) -> bool:
+    def _engine_loaded(self, engine: "Engine | None", failure: str | None) -> bool:
         self.engine, self.failure = engine, failure
         if self.window:
             self.window.engine_changed()
