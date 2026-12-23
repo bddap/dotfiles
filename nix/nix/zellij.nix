@@ -1,5 +1,5 @@
 # The patched zellij + the zellij-spiral plugin wasm, as plain derivations, so
-# `./home-manager build` produces both with no flakes and no build-on-launch.
+# `./home-manager-build` produces both with no flakes and no build-on-launch.
 # `zellij` (the fork) goes on PATH — it adds the pane-slot-binding API the spiral
 # needs, which stock zellij lacks. The wasm store path is what the config loads.
 #
@@ -14,8 +14,8 @@ let
     overlays = [ (import sources.rust-overlay) ];
   };
 
-  # zellij plugins are WASI modules; the stock pinned rustc ships only
-  # wasm32-unknown-unknown, so pull a toolchain carrying the wasm32-wasip1 std.
+  # zellij plugins are WASI modules; the stock pinned rustc lacks the
+  # wasm32-wasip1 std, so pull a toolchain carrying it.
   rustWasm = pkgs.rust-bin.stable.latest.default.override {
     targets = [ "wasm32-wasip1" ];
   };
