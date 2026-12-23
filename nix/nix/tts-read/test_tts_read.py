@@ -1,12 +1,17 @@
+import itertools
+import tempfile
 import threading
 import time
 import unittest
+import weakref
+from pathlib import Path
 from typing import ClassVar, override
+from unittest import mock
 
 import numpy as np
+import torch
 
 import tts_read
-from engine import Engine
 from gi.repository import GLib, Gst
 
 
@@ -91,11 +96,14 @@ class Locate(unittest.TestCase):
 
 
 class Synthesis(unittest.TestCase):
-    engine: ClassVar[Engine]
+    engines: ClassVar[dict[str, tts_read.Engine]]
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.engine = Engine()
+        cls.engines = {name: tts_read.load_engine(name) for name in tts_read.ENGINES}
+
+    def test_importing_an_engine_leaves_the_thread_count(self) -> None:
+        self.assertEqual(torch.get_num_threads(), tts_read.THREADS)
 
     def test_close_mid_pump_raises_nothing(self) -> None:
         in_flight, pumped = threading.Event(), threading.Event()
@@ -114,17 +122,20 @@ class Synthesis(unittest.TestCase):
                 pumped.set()
 
         Gst.init(None)
-        player = Held(self.engine, "One. Two.", 1.0, lambda error: None)
+        player = Held(self.engines[tts_read.DEFAULT_ENGINE], "One. Two.", 1, 1.0, lambda error: None)
+        self.assertEqual(player.origin, 1)
         in_flight.wait()
         player.close()
         self.assertTrue(pumped.is_set())
 
     def test_sentence_becomes_mono_audio_at_the_player_rate(self) -> None:
-        audio = self.engine.synth("The quick brown fox jumps over the lazy dog.")
-        self.assertEqual((self.engine.sample_rate, audio.ndim, audio.dtype), (tts_read.SAMPLE_RATE, 1, np.float32))
-        self.assertGreater(len(audio) / tts_read.SAMPLE_RATE, 1.0)
-        self.assertLess(len(audio) / tts_read.SAMPLE_RATE, 6.0)
-        self.assertGreater(float(np.abs(audio).max()), 0.05)
+        for name, engine in self.engines.items():
+            with self.subTest(engine=name):
+                audio = engine.synth("The quick brown fox jumps over the lazy dog.")
+                self.assertEqual((engine.sample_rate, audio.ndim, audio.dtype), (tts_read.SAMPLE_RATE, 1, np.float32))
+                self.assertGreater(len(audio) / tts_read.SAMPLE_RATE, 1.0)
+                self.assertLess(len(audio) / tts_read.SAMPLE_RATE, 6.0)
+                self.assertGreater(float(np.abs(audio).max()), 0.05)
 
     def test_image_placeholder_lines_play_through(self) -> None:
         Gst.init(None)
@@ -149,19 +160,113 @@ class Synthesis(unittest.TestCase):
                     self.unanswered = True
                     context.wakeup()
 
-        for text in (
+        texts = (
             "Larger Y-axis numbers mean more efficient.\n\n\ufffc\n\nThis is a logarithmic graph.",
             "Larger Y-axis numbers mean more efficient.\n\n\ufffc",
-        ):
-            with self.subTest(text=text):
+        )
+        for (name, engine), text in itertools.product(self.engines.items(), texts):
+            with self.subTest(engine=name, text=text):
                 ended: list[str | None] = []
-                player = Watched(self.engine, text, 3.0, ended.append)
+                player = Watched(engine, text, 0, 3.0, ended.append)
                 while not ended and not player.unanswered:
                     context.iteration(True)
                 player.close()
                 self.assertFalse(player.unanswered)
                 self.assertEqual(ended, [None])
                 self.assertEqual(sorted(player.starts), list(range(len(player.spans))))
+
+
+class Silent:
+    sample_rate = tts_read.SAMPLE_RATE
+
+    def synth(self, text: str) -> tts_read.Audio:
+        return tts_read.EMPTY_AUDIO
+
+
+class EngineChoice(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = Path(directory.name, "tts-read", "engine")
+        self.enterContext(mock.patch.object(tts_read, "ENGINE_FILE", self.file))
+
+    def test_choice_survives_a_restart(self) -> None:
+        self.assertEqual(tts_read.App().engine_name, "Kokoro")
+        tts_read.save_engine("VelvetVoice")
+        self.assertEqual(tts_read.App().engine_name, "VelvetVoice")
+
+    def test_unknown_choice_falls_back_to_the_default(self) -> None:
+        self.file.parent.mkdir()
+        for stored in (b"gone\n", b"", b"\xff"):
+            with self.subTest(stored=stored):
+                self.file.write_bytes(stored)
+                self.assertEqual(tts_read.App().engine_name, "Kokoro")
+
+    def test_switch_while_loading_loads_only_the_last_choice_next(self) -> None:
+        release, returned = threading.Event(), threading.Event()
+        velvetvoice = Silent()
+
+        def slow_kokoro() -> tts_read.Engine:
+            release.wait()
+            time.sleep(0.05)
+            returned.set()
+            return Silent()
+
+        def build_velvetvoice() -> tts_read.Engine:
+            self.assertTrue(returned.is_set())
+            return velvetvoice
+
+        engines = {"Kokoro": lambda: slow_kokoro, "VelvetVoice": lambda: build_velvetvoice}
+        with mock.patch.object(tts_read, "ENGINES", engines):
+            app = tts_read.App()
+            app._start_loading()
+            app.switch_engine("VelvetVoice")
+            release.set()
+            self.settle(app)
+        self.assertIs(app.engine, velvetvoice)
+
+    def test_switch_mid_sentence_frees_the_old_engine_before_the_next_loads(self) -> None:
+        speaking, finish = threading.Event(), threading.Event()
+        model: list[weakref.ref[Model]] = []
+
+        class Model:
+            def __init__(self) -> None:
+                self.layer = self
+
+        class Speaking(Silent):
+            def __init__(self) -> None:
+                self.model = Model()
+                model.append(weakref.ref(self.model))
+
+            @override
+            def synth(self, text: str) -> tts_read.Audio:
+                speaking.set()
+                finish.wait()
+                return super().synth(text)
+
+        def build_velvetvoice() -> tts_read.Engine:
+            self.assertIsNone(model[0]())
+            return Silent()
+
+        Gst.init(None)
+        engines = {"Kokoro": lambda: Speaking, "VelvetVoice": lambda: build_velvetvoice}
+        with mock.patch.object(tts_read, "ENGINES", engines):
+            app = tts_read.App()
+            app._start_loading()
+            self.settle(app)
+            assert app.engine is not None
+            player = tts_read.Player(app.engine, "One. Two.", 0, 1.0, lambda error: None)
+            speaking.wait()
+            player.close()
+            del player
+            app.switch_engine("VelvetVoice")
+            finish.set()
+            self.settle(app)
+        self.assertIsNone(app.failure)
+
+    def settle(self, app: tts_read.App) -> None:
+        while app.loading:
+            GLib.MainContext.default().iteration(True)
 
 
 if __name__ == "__main__":

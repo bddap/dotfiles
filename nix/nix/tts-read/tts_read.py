@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+import gc
 import os
 import re
 import sys
 import threading
 import traceback
+import weakref
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -16,11 +19,9 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gdk, Gio, GLib, GObject, Gst, Gtk
 
-if TYPE_CHECKING:
-    from engine import Engine
-
 SAMPLE_RATE = 24000
 DEFAULT_SPEED = 2.0
+THREADS = max(1, min(8, (os.cpu_count() or 2) // 2))
 APP_ID = "app.tts_read"
 SILENCE = bytes(SAMPLE_RATE // 20 * 4)
 WINDOW = SAMPLE_RATE * 30 // 1000
@@ -31,6 +32,54 @@ Audio = NDArray[np.float32]
 Highlight = Span | None
 
 EMPTY_AUDIO: Audio = np.zeros(0, np.float32)
+
+
+class Engine(Protocol):
+    sample_rate: int
+
+    def synth(self, text: str) -> Audio: ...
+
+
+def import_kokoro() -> Callable[[], Engine]:
+    from engines.kokoro import Kokoro
+
+    return Kokoro
+
+
+def import_velvetvoice() -> Callable[[], Engine]:
+    from engines.velvetvoice import VelvetVoice
+
+    return VelvetVoice
+
+
+ENGINES = {"Kokoro": import_kokoro, "VelvetVoice": import_velvetvoice}
+DEFAULT_ENGINE = "Kokoro"
+ENGINE_FILE = Path(GLib.get_user_config_dir(), "tts-read", "engine")
+
+
+def load_engine(name: str) -> Engine:
+    import torch
+
+    build = ENGINES[name]()
+    # After the import: pocket_tts sets one thread when imported.
+    torch.set_num_threads(THREADS)
+    engine = build()
+    if engine.sample_rate != SAMPLE_RATE:
+        raise RuntimeError(f"engine emits {engine.sample_rate} Hz, the player plays {SAMPLE_RATE} Hz")
+    return engine
+
+
+def saved_engine() -> str:
+    try:
+        name = ENGINE_FILE.read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return DEFAULT_ENGINE
+    return name if name in ENGINES else DEFAULT_ENGINE
+
+
+def save_engine(name: str) -> None:
+    ENGINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ENGINE_FILE.write_text(name + "\n")
 
 
 def sentence_spans(text: str) -> list[Span]:
@@ -82,7 +131,7 @@ def locate(
 
 
 class Player:
-    def __init__(self, engine: "Engine", text: str, speed: float, on_done: Callable[[str | None], None]) -> None:
+    def __init__(self, engine: Engine, text: str, sentence: int, speed: float, on_done: Callable[[str | None], None]) -> None:
         self.engine, self.text, self.speed, self.on_done = engine, text, speed, on_done
         self.spans = sentence_spans(text)
         self.chunks: list[Audio | None] = [None] * len(self.spans)
@@ -108,7 +157,7 @@ class Player:
             self.bus.connect("message::eos", self._eos),
             self.bus.connect("message::error", self._error),
         ]
-        self.seek(0)
+        self.seek(sentence)
 
     def seek(self, sentence: int) -> None:
         self.pipeline.set_state(Gst.State.NULL)
@@ -209,7 +258,7 @@ class Window(Gtk.ApplicationWindow):
         super().__init__(application=app, title="Read Aloud", default_width=640, default_height=360)
         self.app = app
         self.player: Player | None = None
-        self.pending: str | None = None
+        self.pending: tuple[str, int] | None = None
         self.want_read = False
         self.lit: Highlight = None
         self.speed_timer = 0
@@ -240,8 +289,13 @@ class Window(Gtk.ApplicationWindow):
         self.speed_spin.set_value(DEFAULT_SPEED)
         self.speed_spin.connect("value-changed", self._speed_changed)
 
+        names = list(ENGINES)
+        self.engine_menu = Gtk.DropDown.new_from_strings(names)
+        self.engine_menu.set_selected(names.index(app.engine_name))
+        self.engine_menu.connect("notify::selected", self._engine_selected)
+
         controls = Gtk.Box(spacing=6, margin_start=6, margin_end=6, margin_top=6, margin_bottom=6)
-        for w in (self.play_button, self.progress, self.speed_spin):
+        for w in (self.play_button, self.progress, self.engine_menu, self.speed_spin):
             controls.append(w)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.append(scroller)
@@ -272,28 +326,39 @@ class Window(Gtk.ApplicationWindow):
             text = ""
         self.start(text.strip())
 
-    def start(self, text: str) -> None:
+    def start(self, text: str, sentence: int = 0) -> None:
         self.stop()
         self.buffer.set_text(text or "(nothing selected)")
         self.progress.set_fraction(0)
         if not text:
             return
-        if self.app.failure is not None:
-            self.set_title("Read Aloud — voice failed to load")
-            self.buffer.set_text(self.app.failure)
-            return
         if self.app.engine is None:
-            self.pending = text
-            self.set_title("Read Aloud — loading voice…")
+            self.pending = text, sentence
+            if self.app.failure is None:
+                self.set_title("Read Aloud — loading voice…")
+            else:
+                self.set_title("Read Aloud — voice failed to load")
+                self.buffer.set_text(self.app.failure)
             return
         self.set_title("Read Aloud")
-        self.player = Player(self.app.engine, text, self.speed_spin.get_value(), self._on_done)
+        self.player = Player(self.app.engine, text, sentence, self.speed_spin.get_value(), self._on_done)
         self.play_button.set_icon_name("media-playback-pause-symbolic")
 
     def engine_changed(self) -> None:
         if self.pending:
-            text, self.pending = self.pending, None
-            self.start(text)
+            self.start(*self.pending)
+
+    def _engine_selected(self, menu: Gtk.DropDown, pspec: GObject.ParamSpec) -> None:
+        resume = self.pending
+        if self.player:
+            resume = self.player.text, 0 if self.player.done else int(self.player.position()[0])
+        self.stop()
+        name = list(ENGINES)[menu.get_selected()]
+        self.app.switch_engine(name)
+        if resume:
+            self.start(*resume)
+        self.view.grab_focus()
+        save_engine(name)
 
     def stop(self) -> None:
         if self.player:
@@ -376,7 +441,9 @@ class Window(Gtk.ApplicationWindow):
 class App(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(application_id=APP_ID)
-        self.engine: "Engine | None" = None
+        self.engine: Engine | None = None
+        self.engine_name = saved_engine()
+        self.loading = False
         self.failure: str | None = None
         self.window: Window | None = None
 
@@ -384,23 +451,39 @@ class App(Gtk.Application):
         Gtk.Application.do_startup(self)
         Gst.init(None)
         self.hold()
-        threading.Thread(target=self._load_engine, daemon=True).start()
+        self._start_loading()
 
-    def _load_engine(self) -> None:
+    def switch_engine(self, name: str) -> None:
+        self.engine_name = name
+        old, self.engine, self.failure = self.engine, None, None
+        if not self.loading:
+            self._start_loading(old)
+
+    def _start_loading(self, old: Engine | None = None) -> None:
+        self.loading = True
+        released = threading.Event()
+        if old is None:
+            released.set()
+        else:
+            weakref.finalize(old, released.set)
+        threading.Thread(target=self._load_engine, args=(self.engine_name, released), daemon=True).start()
+
+    def _load_engine(self, name: str, released: threading.Event) -> None:
+        # A sentence still being synthesized holds the old engine, and VelvetVoice's layers are reference cycles.
+        released.wait()
+        gc.collect()
         try:
-            import torch
-            from engine import Engine
-
-            torch.set_num_threads(max(1, min(8, (os.cpu_count() or 2) // 2)))
-            engine = Engine()
-            if engine.sample_rate != SAMPLE_RATE:
-                raise RuntimeError(f"engine emits {engine.sample_rate} Hz, the player plays {SAMPLE_RATE} Hz")
+            engine = load_engine(name)
         except Exception:
-            GLib.idle_add(self._engine_loaded, None, traceback.format_exc())
+            GLib.idle_add(self._engine_loaded, name, None, traceback.format_exc())
             return
-        GLib.idle_add(self._engine_loaded, engine, None)
+        GLib.idle_add(self._engine_loaded, name, engine, None)
 
-    def _engine_loaded(self, engine: "Engine | None", failure: str | None) -> bool:
+    def _engine_loaded(self, name: str, engine: Engine | None, failure: str | None) -> bool:
+        self.loading = False
+        if name != self.engine_name:
+            self._start_loading(engine)
+            return GLib.SOURCE_REMOVE
         self.engine, self.failure = engine, failure
         if self.window:
             self.window.engine_changed()
