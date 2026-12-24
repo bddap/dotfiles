@@ -71,7 +71,6 @@
 (add-hook 'typescript-mode-hook #'eglot-ensure)
 (add-hook 'typescript-ts-mode-hook #'eglot-ensure)
 (add-hook 'tsx-ts-mode-hook #'eglot-ensure)
-(add-hook 'typscript-ts-mode-hook #'eglot-ensure)
 (add-hook 'js-mode-hook #'eglot-ensure)
 (add-hook 'nix-mode-hook #'eglot-ensure)
 (add-hook 'python-ts-mode-hook #'eglot-ensure)

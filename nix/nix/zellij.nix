@@ -61,13 +61,12 @@ let
     doCheck = false;
   };
 
-  # Reuse nixpkgs' whole zellij build (protoc, embedded assets, plugin bundling,
-  # manpage, completions); only repoint src + cargo deps at the fork.
+  # Reuse nixpkgs' whole zellij build (manpage, completions); only repoint src +
+  # cargo deps at the fork.
   #
   # cargoDeps is passed directly, not via an overridden cargoHash: buildRustPackage
   # reads cargoHash from the raw function argument, which overrideAttrs (a fixpoint
   # over the result) can't reach — so an overridden cargoHash is silently ignored.
-  # A prebuilt cargoDeps takes the recipe's `cargoDeps != null` branch instead.
   zellij-forked-unwrapped = pkgs.zellij-unwrapped.overrideAttrs (_: {
     version = "0.45.0-pane-slot-binding";
     src = forkSrc;
@@ -76,8 +75,8 @@ let
       src = forkSrc;
       hash = "sha256-PLHoJcjyjd1jX/ZPf/Mh6n5VEQ2/Q4RZrZShm8yAeDM=";
     };
-    # Our version string carries the fork suffix; the upstream --version check
-    # expects a plain semver, so skip it.
+    # Our version string carries the fork suffix, which `zellij --version` lacks,
+    # so the upstream version check would fail.
     doInstallCheck = false;
   });
 in {
