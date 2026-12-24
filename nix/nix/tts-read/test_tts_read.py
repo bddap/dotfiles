@@ -14,8 +14,31 @@ import torch
 
 import tts_read
 from engines.kokoro import MODEL_PHONEMES, Kokoro
+from engines import velvetvoice
 from engines.velvetvoice import VelvetVoice
 from gi.repository import GLib, Gst
+
+
+def stretch(audio: tts_read.Audio, speed: float) -> tts_read.Audio:
+    return tts_read.Stretcher(speed).push(audio, True)
+
+
+def speech(seconds: float, done: bool = True) -> tts_read.Speech:
+    result = tts_read.Speech()
+    result.parts = [np.zeros(int(seconds * tts_read.SAMPLE_RATE), np.float32)]
+    result.done = done
+    return result
+
+
+def sentences_of(parts: Iterator[tuple[tts_read.Audio, bool]]) -> list[tts_read.Audio]:
+    sentences: list[tts_read.Audio] = []
+    spoken: list[tts_read.Audio] = []
+    for part, ends in parts:
+        spoken.append(part)
+        if ends:
+            sentences.append(np.concatenate(spoken))
+            spoken = []
+    return sentences
 
 
 class SentenceSpans(unittest.TestCase):
@@ -40,62 +63,68 @@ class Stretch(unittest.TestCase):
     def test_speed_scales_length_and_keeps_pitch(self) -> None:
         tone = self.tone(1.0, 440.0)
         for speed in (0.5, 1.5, 2.0, 3.0):
-            out = tts_read.stretch(tone, speed)
+            out = stretch(tone, speed)
             self.assertEqual(len(out), int(len(tone) / speed))
             self.assertAlmostEqual(self.peak_hz(out), 440.0, delta=6.0)
             self.assertLess(np.abs(out).max(), 1.5)
+
+    def test_parts_stretch_as_the_whole_does(self) -> None:
+        noise = np.random.default_rng(1).normal(0, 0.1, 2 * tts_read.SAMPLE_RATE + 7).astype(np.float32)
+        for speed, cuts in itertools.product((0.5, 1.0, 1.5, 2.0, 3.0), ([100], [15000, 15001, 40000], [47990])):
+            with self.subTest(speed=speed, cuts=cuts):
+                stretcher = tts_read.Stretcher(speed)
+                parts = np.split(noise, cuts)
+                out = [stretcher.push(part, part is parts[-1]) for part in parts]
+                np.testing.assert_allclose(np.concatenate(out), stretch(noise, speed), atol=1e-6)
 
     def test_last_samples_reach_the_output(self) -> None:
         for speed in (0.5, 2.0, 3.0):
             audio = np.zeros(int(1.01 * tts_read.SAMPLE_RATE), np.float32)
             audio[-60:] = 1.0
-            out = tts_read.stretch(audio, speed)
+            out = stretch(audio, speed)
             self.assertGreater(np.abs(out[-tts_read.WINDOW :]).max(), 0.5)
             self.assertEqual(np.abs(out[: -2 * tts_read.WINDOW]).max(), 0.0)
 
     def test_short_audio_keeps_the_length_contract(self) -> None:
         short = self.tone(0.02, 440.0)
         for speed in (0.5, 3.0):
-            out = tts_read.stretch(short, speed)
+            out = stretch(short, speed)
             self.assertEqual((len(out), out.dtype), (int(len(short) / speed), np.float32))
 
     def test_speed_one_is_identity(self) -> None:
         tone = self.tone(0.2, 440.0)
-        self.assertIs(tts_read.stretch(tone, 1.0), tone)
+        self.assertIs(stretch(tone, 1.0), tone)
 
 
 class Locate(unittest.TestCase):
     spans: ClassVar[list[tts_read.Span]] = [(0, 9), (10, 19)]
-    chunks: ClassVar[list[tts_read.Audio | None]] = [
-        np.zeros(2 * tts_read.SAMPLE_RATE, np.float32),
-        np.zeros(1 * tts_read.SAMPLE_RATE, np.float32),
-    ]
     starts: ClassVar[dict[int, int]] = {0: 0, 1: int(3e9)}
+    ends: ClassVar[dict[int, int]] = {0: int(2e9), 1: int(4e9)}
+
+    def locate(self, seconds: float, origin: int, starts: dict[int, int], ends: dict[int, int]) -> tuple[float, tts_read.Highlight]:
+        return tts_read.locate(int(seconds * 1e9), origin, self.spans, starts, ends)
 
     def test_silence_gap_between_chunks_lights_nothing(self) -> None:
-        self.assertEqual(tts_read.locate(int(2.5e9), 0, self.spans, self.starts, self.chunks, 1.0), (1, None))
+        self.assertEqual(self.locate(2.5, 0, self.starts, self.ends), (1, None))
 
     def test_sentence_is_found_relative_to_its_chunk_start(self) -> None:
-        pos, sentence = tts_read.locate(int(3.2e9), 0, self.spans, self.starts, self.chunks, 1.0)
+        pos, sentence = self.locate(3.2, 0, self.starts, self.ends)
         self.assertAlmostEqual(pos, 1.2)
         self.assertEqual(sentence, (10, 19))
-        self.assertEqual(tts_read.locate(int(1.5e9), 0, self.spans, self.starts, self.chunks, 1.0), (0.75, (0, 9)))
+        self.assertEqual(self.locate(1.5, 0, self.starts, self.ends), (0.75, (0, 9)))
 
     def test_origin_skips_sentences_before_the_seek_point(self) -> None:
-        self.assertEqual(tts_read.locate(int(0.25e9), 1, self.spans, {1: 0}, self.chunks, 1.0), (1.25, (10, 19)))
-
-    def test_speed_scales_chunk_duration(self) -> None:
-        self.assertEqual(tts_read.locate(int(0.5e9), 0, self.spans, self.starts, self.chunks, 2.0), (0.5, (0, 9)))
-        self.assertEqual(tts_read.locate(int(1.5e9), 0, self.spans, self.starts, self.chunks, 2.0), (1, None))
+        self.assertEqual(self.locate(0.25, 1, {1: 0}, {1: int(1e9)}), (1.25, (10, 19)))
 
     def test_empty_chunk_is_stepped_over(self) -> None:
-        chunks = [tts_read.EMPTY_AUDIO, self.chunks[1]]
-        self.assertEqual(tts_read.locate(int(0.2e9), 0, self.spans, {0: 0, 1: 0}, chunks, 1.0), (1.2, (10, 19)))
+        self.assertEqual(self.locate(0.2, 0, {0: 0, 1: 0}, {0: 0, 1: int(1e9)}), (1.2, (10, 19)))
 
     def test_unpushed_chunk_waits_and_end_is_past_last_chunk(self) -> None:
-        self.assertEqual(tts_read.locate(int(0.5e9), 0, self.spans, {0: 0}, self.chunks, 1.0), (0.25, (0, 9)))
-        self.assertEqual(tts_read.locate(int(2.5e9), 0, self.spans, {0: 0}, self.chunks, 1.0), (1, None))
-        self.assertEqual(tts_read.locate(int(9e9), 0, self.spans, self.starts, self.chunks, 1.0), (2, None))
+        self.assertEqual(self.locate(2.5, 0, {0: 0}, {0: int(2e9)}), (1, None))
+        self.assertEqual(self.locate(9, 0, self.starts, self.ends), (2, None))
+
+    def test_a_sentence_whose_end_is_not_pushed_stays_lit(self) -> None:
+        self.assertEqual(self.locate(1.5, 0, {0: 0}, {}), (0, (0, 9)))
 
 
 class Synthesis(unittest.TestCase):
@@ -134,7 +163,7 @@ class Synthesis(unittest.TestCase):
     def test_sentence_becomes_mono_audio_at_the_player_rate(self) -> None:
         for name, engine in self.engines.items():
             with self.subTest(engine=name):
-                [audio] = engine.read(None, ["The quick brown fox jumps over the lazy dog."])
+                [audio] = sentences_of(engine.read(None, ["The quick brown fox jumps over the lazy dog."]))
                 self.assertEqual((engine.sample_rate, audio.ndim, audio.dtype), (tts_read.SAMPLE_RATE, 1, np.float32))
                 self.assertGreater(len(audio) / tts_read.SAMPLE_RATE, 1.0)
                 self.assertLess(len(audio) / tts_read.SAMPLE_RATE, 6.0)
@@ -148,7 +177,7 @@ class Synthesis(unittest.TestCase):
         sentences = ["Fog had rolled in overnight.", "The harbor was quiet.", "Nobody had told the lamp."]
         for name, engine in self.engines.items():
             with self.subTest(engine=name):
-                flowing = list(engine.read(None, sentences))
+                flowing = sentences_of(engine.read(None, sentences))
                 self.assertEqual(len(flowing), len(sentences))
                 edges = [self.silence_around(audio) for audio in flowing]
                 self.assertLess(max(lead for lead, _ in edges), 0.35)
@@ -160,10 +189,10 @@ class Synthesis(unittest.TestCase):
         for name, engine in self.engines.items():
             with self.subTest(engine=name):
                 before, sentence = "The harbor was quiet.", "Nobody had told the lamp."
-                [alone] = engine.read(None, [sentence])
-                _, following = engine.read(None, [before, sentence])
+                [alone] = sentences_of(engine.read(None, [sentence]))
+                _, following = sentences_of(engine.read(None, [before, sentence]))
                 list(engine.read(None, [before]))
-                [resumed] = engine.read(before, [sentence])
+                [resumed] = sentences_of(engine.read(before, [sentence]))
                 self.assertNotEqual(len(alone), len(resumed))
                 self.assertEqual(len(following), len(resumed))
 
@@ -171,7 +200,7 @@ class Synthesis(unittest.TestCase):
         sentences = ["We saw " + ", ".join(["a boat near the rocks"] * 30) + ".", "It drifted."]
         for name, engine in self.engines.items():
             with self.subTest(engine=name):
-                long, short = engine.read(None, sentences)
+                long, short = sentences_of(engine.read(None, sentences))
                 self.assertGreater(len(long) / tts_read.SAMPLE_RATE, 20)
                 self.assertLess(len(short) / tts_read.SAMPLE_RATE, 3)
 
@@ -188,26 +217,66 @@ class Synthesis(unittest.TestCase):
 
     def test_a_sentence_kokoro_cannot_phonemize_costs_no_other(self) -> None:
         with mock.patch("traceback.print_exc") as printed:
-            lengths = [len(audio) for audio in self.engines["Kokoro"].read(None, ["One.", "1" * 400, "Two."])]
+            lengths = [len(a) for a in sentences_of(self.engines["Kokoro"].read(None, ["One.", "1" * 400, "Two."]))]
         printed.assert_called_once()
         self.assertEqual([n > 0 for n in lengths], [True, False, True])
 
     def test_velvetvoice_starts_afresh_when_it_cannot_continue(self) -> None:
         engine = self.engines["VelvetVoice"]
         assert isinstance(engine, VelvetVoice)
-        said: list[str] = []
-        speak = engine._continue
+        runtime = engine.tts._runtime(1)
+        prefill, texts = runtime.prefill, list[str]()
 
-        def fails_in_context(before: str, context: torch.Tensor, piece: str) -> tuple[tts_read.Audio, torch.Tensor]:
-            said.append(before)
-            if before:
-                raise RuntimeError("expected by the test")
-            return speak(before, context, piece)
+        def no_room_for_two(batch: list[str]) -> object:
+            texts.extend(batch)
+            if "One." in batch[0] and "Two." in batch[0]:
+                raise ValueError("expected by the test")
+            return prefill(batch)
 
-        with mock.patch.object(engine, "_continue", fails_in_context):
-            lengths = [len(audio) for audio in engine.read(None, ["One.", "Two."])]
-        self.assertEqual(said, ["", "One.", ""])
-        self.assertTrue(all(lengths))
+        with mock.patch.object(runtime, "prefill", no_room_for_two):
+            spoken = sentences_of(engine.read(None, ["One.", "Two."]))
+        self.assertEqual([text.strip() for text in texts], ["One.", "One. Two.", "Two."])
+        self.assertTrue(all(len(audio) for audio in spoken))
+
+    def test_a_following_sentence_arrives_in_parts(self) -> None:
+        for name, engine in self.engines.items():
+            with self.subTest(engine=name):
+                parts = list(engine.read("Fog.", ["He climbed the stairs slowly, counting each one out of habit."]))
+                self.assertGreater(len(parts), 1)
+                self.assertEqual([ends for _, ends in parts], [False] * (len(parts) - 1) + [True])
+
+    def test_velvetvoice_keeps_its_context_when_the_reader_stops_at_a_sentence(self) -> None:
+        engine = self.engines["VelvetVoice"]
+        assert isinstance(engine, VelvetVoice)
+        before, sentence = "The harbor was quiet.", "Nobody had told the lamp."
+        _, following = sentences_of(engine.read(None, [before, sentence]))
+        parts = engine.read(None, [before, sentence])
+        while not next(parts)[1]:
+            pass
+        del parts
+        [resumed] = sentences_of(engine.read(before, [sentence]))
+        self.assertEqual(len(following), len(resumed))
+
+    def test_velvetvoice_replays_context_in_blocks_as_it_does_frame_by_frame(self) -> None:
+        engine = self.engines["VelvetVoice"]
+        assert isinstance(engine, VelvetVoice)
+        seen: list[torch.Tensor] = []
+        for frames in (1, velvetvoice.REPLAY_FRAMES):
+            with mock.patch.object(velvetvoice, "REPLAY_FRAMES", frames):
+                list(engine.read(None, ["The harbor was quiet.", "Fog."]))
+            assert engine.last is not None
+            seen.append(engine.last[2])
+        self.assertEqual(seen[0].shape, seen[1].shape)
+        self.assertLess(float((seen[0] - seen[1]).abs().max()), 0.05)
+
+    def test_kokoro_cuts_a_sentence_where_it_is_quiet(self) -> None:
+        sentence = "The keeper climbed the stairs slowly, counting each one out of habit, and stopped at the top."
+        parts = [part for part, _ in self.engines["Kokoro"].read("Fog.", [sentence])]
+        self.assertGreater(len(parts), 1)
+        voice = float(np.sqrt(np.mean(np.concatenate(parts) ** 2)))
+        for before, after in zip(parts, parts[1:]):
+            seam = np.concatenate([before[-240:], after[:240]])
+            self.assertLess(float(np.sqrt(np.mean(seam**2))), voice / 4)
 
     def test_image_placeholder_lines_play_through(self) -> None:
         Gst.init(None)
@@ -251,24 +320,27 @@ class Synthesis(unittest.TestCase):
 class Silent:
     sample_rate = tts_read.SAMPLE_RATE
 
-    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tts_read.Audio]:
-        yield from (tts_read.EMPTY_AUDIO for _ in sentences)
+    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[tts_read.Audio, bool]]:
+        yield from ((tts_read.EMPTY_AUDIO, True) for _ in sentences)
 
 
 class Script(Silent):
-    """Yields one sample per sentence and records what it was asked to follow."""
+    """Yields two one-sample parts per sentence and records what it was asked to follow."""
 
-    def __init__(self, failing: str = "") -> None:
+    def __init__(self, failing: str = "", failing_midway: str = "") -> None:
         self.asked: list[tuple[str | None, list[str]]] = []
-        self.failing = failing
+        self.failing, self.failing_midway = failing, failing_midway
 
     @override
-    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tts_read.Audio]:
+    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[tts_read.Audio, bool]]:
         self.asked.append((before, list(sentences)))
         for sentence in sentences:
             if sentence == self.failing:
                 raise RuntimeError("expected by the test")
-            yield np.ones(1, np.float32)
+            yield np.ones(1, np.float32), False
+            if sentence == self.failing_midway:
+                raise RuntimeError("expected by the test")
+            yield np.ones(1, np.float32), True
 
 
 class ReadAhead(unittest.TestCase):
@@ -284,7 +356,7 @@ class ReadAhead(unittest.TestCase):
         player = self.player(engine, "One. Two. Three. Four.", 2)
         player._synthesize(2, player.generation)
         self.assertEqual(engine.asked, [(None, ["Three.", "Four."])])
-        player.chunks[3] = None
+        player.speeches[3] = None
         player._synthesize(0, player.generation)
         self.assertEqual(engine.asked[1:], [(None, ["One.", "Two.", "Three.", "Four."]), ("Three.", ["Four."])])
 
@@ -293,7 +365,7 @@ class ReadAhead(unittest.TestCase):
         player = self.player(engine, "One. Two. Three.")
         with mock.patch("traceback.print_exc"):
             player._synthesize(0, player.generation)
-        self.assertEqual([len(c) for c in player.chunks if c is not None], [1, 0, 1])
+        self.assertEqual([s.samples() for s in player.speeches if s], [2, 0, 2])
         self.assertEqual(engine.asked[-1], ("Two.", ["Three."]))
 
     def test_a_seek_stops_the_read_after_the_sentence_in_flight(self) -> None:
@@ -301,21 +373,93 @@ class ReadAhead(unittest.TestCase):
 
         class Interrupted(Script):
             @override
-            def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tts_read.Audio]:
-                for audio in super().read(before, sentences):
+            def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[tts_read.Audio, bool]]:
+                for part in super().read(before, sentences):
                     with mock.patch.object(threading.Thread, "start"), mock.patch.object(player, "play"):
                         player.seek(0)
-                    yield audio
+                    yield part
 
         player = self.player(Interrupted(), "One. Two. Three.")
         player._synthesize(0, player.generation)
-        self.assertEqual([chunk is None for chunk in player.chunks], [False, True, True])
+        self.assertEqual([speech is None for speech in player.speeches], [False, True, True])
+        assert player.speeches[0] is not None
+        self.assertEqual((player.speeches[0].done, player.speeches[0].samples()), (True, 2))
+
+    def pump(self, player: tts_read.Player) -> tts_read.Audio | None:
+        source = mock.Mock()
+        with mock.patch.object(player, "src", source):
+            player._pump(source, 0)
+        signal, *arguments = source.emit.call_args.args
+        if signal == "end-of-stream":
+            return None
+        buffer = arguments[0]
+        return np.frombuffer(buffer.extract_dup(0, buffer.get_size()), np.float32)
+
+    def test_a_sentence_that_fails_midway_ends_there_and_a_seek_retries_it(self) -> None:
+        player: tts_read.Player
+        heard: list[tts_read.Audio] = []
+
+        class HeardFirst(Script):
+            @override
+            def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[tts_read.Audio, bool]]:
+                try:
+                    yield from super().read(before, sentences)
+                except RuntimeError:
+                    heard.extend(audio for _ in range(3) if (audio := pump(player)) is not None)
+                    raise
+
+        pump = self.pump
+        player = self.player(HeardFirst(failing_midway="Two."), "One. Two. Three.")
+        with mock.patch("traceback.print_exc"):
+            player._synthesize(0, player.generation)
+        self.assertEqual(len(heard), 3)
+        # Without an end the player would wait in silence for ever.
+        heard.extend(audio for _ in range(5) if (audio := self.pump(player)) is not None)
+        self.assertEqual(player.next_push, len(player.spans))
+        self.assertEqual(sum(len(audio) for audio in heard), 5)
+        with mock.patch.object(threading.Thread, "start"), mock.patch.object(player, "play"):
+            player.seek(0)
+        self.assertEqual([speech is None for speech in player.speeches], [False, True, False])
+
+    def test_parts_of_a_sentence_share_one_stretch_and_a_seek_starts_it_over(self) -> None:
+        player = self.player(Script(), "One. Two.")
+        player.speed = 2.0
+        noise = np.random.default_rng(1).normal(0, 0.1, tts_read.SAMPLE_RATE).astype(np.float32)
+        spoken = player.speeches[0] = tts_read.Speech()
+        spoken.parts, spoken.done = np.split(noise, [15000]), True
+        first, second = self.pump(player), self.pump(player)
+        assert first is not None and second is not None
+        np.testing.assert_allclose(np.concatenate([first, second]), stretch(noise, 2.0), atol=1e-6)
+        self.assertEqual((player.starts, player.ends), ({0: 0}, {0: player.pushed_ns}))
+        with mock.patch.object(threading.Thread, "start"), mock.patch.object(player, "play"):
+            player.seek(0)
+            self.pump(player)
+            player.seek(0)
+        again = self.pump(player)
+        assert again is not None
+        np.testing.assert_array_equal(again, first)
+
+    def test_playback_starts_whole_and_then_follows_the_parts(self) -> None:
+        player = self.player(Script(), "One. Two.")
+
+        def pushed() -> int:
+            audio = self.pump(player)
+            assert audio is not None
+            return len(audio)
+
+        first = player.speeches[0] = speech(1, done=False)
+        self.assertEqual(pushed(), len(tts_read.SILENCE) // 4)
+        first.done = True
+        self.assertEqual(pushed(), tts_read.SAMPLE_RATE)
+        player.speeches[1] = speech(2, done=False)
+        self.assertEqual(pushed(), 2 * tts_read.SAMPLE_RATE)
+        self.assertEqual(pushed(), len(tts_read.SILENCE) // 4)
 
     def test_only_a_blank_line_lengthens_the_pause(self) -> None:
         player = self.player(Script(), "One. Two.\nThree.\n \nFour.")
         player._synthesize(0, player.generation)
         pause = tts_read.PARAGRAPH_PAUSE
-        self.assertEqual([len(c) for c in player.chunks if c is not None], [1, 1, 1 + pause, 1])
+        self.assertEqual([s.samples() for s in player.speeches if s], [2, 2, 2 + pause, 2])
 
 
 class EngineChoice(unittest.TestCase):
@@ -374,7 +518,7 @@ class EngineChoice(unittest.TestCase):
                 model.append(weakref.ref(self.model))
 
             @override
-            def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tts_read.Audio]:
+            def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[tts_read.Audio, bool]]:
                 speaking.set()
                 finish.wait()
                 return super().read(before, sentences)

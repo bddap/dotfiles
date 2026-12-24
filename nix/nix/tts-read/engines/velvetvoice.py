@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 
 import numpy as np
 import torch
@@ -8,6 +8,7 @@ from velvet_tts._stream import AudioDecoder
 
 DECODE_FRAMES = 8
 CODEC_CONTEXT_FRAMES = 16
+REPLAY_FRAMES = 8
 QUIET = 0.01
 LEAD = 24000 * 3 // 10
 
@@ -19,45 +20,71 @@ class VelvetVoice:
         self.sample_rate: int = self.tts.stream_sample_rate
         self.last: tuple[str, str, torch.Tensor] | None = None
 
-    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[NDArray[np.float32]]:
+    @torch.no_grad()
+    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[NDArray[np.float32], bool]]:
         for sentence in sentences:
-            with self.tts._lock, torch.no_grad():
+            with self.tts._lock:
                 said, latents = "", torch.empty(1, 0, self.tts.model.flow_lm.ldim)
                 if self.last and self.last[0] == before:
                     _, said, latents = self.last
                 self.last = None
-                spoken: list[NDArray[np.float32]] = []
                 for piece in self.tts._split(sentence):
-                    try:
-                        audio, latents = self._continue(said, latents, piece)
-                    except (RuntimeError, ValueError):
-                        if not said:
-                            raise
-                        audio, latents = self._continue("", latents[:, :0], piece)
+                    latents = yield from self._continue(said, latents, piece)
                     said = piece
-                    spoken.append(audio)
                 self.last = sentence, said, latents
+            # The reader may stop at a sentence's end, so its last part follows the context it leaves behind.
+            yield np.zeros(0, np.float32), True
             before = sentence
-            yield np.concatenate(spoken)
 
-    def _continue(self, said: str, context: torch.Tensor, piece: str) -> tuple[NDArray[np.float32], torch.Tensor]:
-        """Speak piece as the model's own continuation of what it said, whose latents are context."""
+    def _continue(
+        self, said: str, context: torch.Tensor, piece: str
+    ) -> Generator[tuple[NDArray[np.float32], bool], None, torch.Tensor]:
+        """Speak piece as the model's own continuation of what it said, whose latents are context; return its latents."""
         model, runtime = self.tts.model, self.tts._runtime(1)
         lm = model.flow_lm
         torch.manual_seed(101)
-        [tail], [limit] = runtime.prefill([f"{said} {piece}"])
-        # One frame at a time: velvet_tts keeps an attention mask for every other length it meets.
-        for frame in ((context - lm.emb_mean) / lm.emb_std).unbind(1):
-            lm.transformer(lm.input_linear(torch.where(runtime.previous.isnan(), lm.bos_emb, runtime.previous)), runtime.state)
-            for offset in runtime.offsets:
-                offset.add_(1)
-            runtime.previous.copy_(frame[:, None])
-        latents, _ = runtime.generate_latents([tail], [limit - context.shape[1]])
+        try:
+            [tail], [limit] = runtime.prefill([f"{said} {piece}"])
+        except ValueError:
+            context = context[:, :0]
+            [tail], [limit] = runtime.prefill([piece])
+        if context.shape[1]:
+            frames = torch.cat([runtime.previous, (context - lm.emb_mean) / lm.emb_std], dim=1)
+            # Short blocks: velvet_tts keeps an attention mask for every length and position it meets.
+            for start in range(0, context.shape[1], REPLAY_FRAMES):
+                block = frames[:, :-1][:, start : start + REPLAY_FRAMES]
+                lm.transformer(lm.input_linear(torch.where(block.isnan(), lm.bos_emb, block)), runtime.state)
+                for offset in runtime.offsets:
+                    offset.add_(block.shape[1])
+            runtime.previous.copy_(frames[:, -1:])
+
         # The codec is stateful too, so it hears the end of the context again before the new latents.
-        heard = torch.cat([context[:, -CODEC_CONTEXT_FRAMES:], latents], dim=1)
-        decoder = AudioDecoder(model, heard.shape[1])
-        decoded = [np.asarray(decoder.push(block)[0], np.float32) for block in torch.split(heard, DECODE_FRAMES, dim=1)]
-        audio = np.concatenate(decoded)[-latents.shape[1] * int(model.sample_rate / model.mimi.frame_rate) :]
-        # The model's silence before a sentence runs from 0.3 to 0.7 s.
-        start = max(0, int(np.argmax(np.abs(audio) > QUIET)) - LEAD)
-        return audio[start:], latents
+        decoder = AudioDecoder(model, CODEC_CONTEXT_FRAMES + limit)
+        if context.shape[1]:
+            decoder.push(context[:, -CODEC_CONTEXT_FRAMES:])
+        latents: list[torch.Tensor] = []
+        undecoded = 0
+        lead: NDArray[np.float32] | None = np.zeros(0, np.float32)
+        end: int | None = None
+        while end is None or len(latents) < end + tail:
+            if context.shape[1] + len(latents) >= limit:
+                raise RuntimeError(f"no end of speech in {piece!r}")
+            latent, ended = runtime.step()
+            if end is None and ended.item() and len(latents) >= model._MIN_FRAMES_BEFORE_EOS:
+                end = len(latents)
+            latents.append(latent * lm.emb_std + lm.emb_mean)
+            undecoded += 1
+            finished = end is not None and len(latents) == end + tail
+            if undecoded < DECODE_FRAMES and not finished:
+                continue
+            audio = np.asarray(decoder.push(torch.cat(latents[-undecoded:], dim=1))[0], np.float32)
+            undecoded = 0
+            if lead is not None:
+                lead = audio = np.concatenate([lead, audio])
+                loud = np.abs(audio) > QUIET
+                if not loud.any() and not finished:
+                    continue
+                # The model's silence before a sentence runs from 0.3 to 0.7 s.
+                audio, lead = audio[max(0, int(loud.argmax()) - LEAD) :], None
+            yield audio, False
+        return torch.cat(latents, dim=1)

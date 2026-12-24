@@ -73,7 +73,7 @@ in stdenv.mkDerivation {
   checkPhase = ''
     runHook preCheck
     MYPY_CACHE_DIR=$TMPDIR/mypy ${checkPython}/bin/python -m mypy --strict --follow-untyped-imports --untyped-calls-exclude kokoro --untyped-calls-exclude velvet_tts tts_read.py test_tts_read.py
-    HOME=$TMPDIR HF_HUB_OFFLINE=1 ${python}/bin/python -m unittest -v test_tts_read
+    HOME=$TMPDIR HF_HUB_OFFLINE=1 OMP_WAIT_POLICY=passive ${python}/bin/python -m unittest -v test_tts_read
     runHook postCheck
   '';
 

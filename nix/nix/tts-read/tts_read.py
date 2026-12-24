@@ -39,8 +39,10 @@ EMPTY_AUDIO: Audio = np.zeros(0, np.float32)
 class Engine(Protocol):
     sample_rate: int
 
-    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[Audio]:
-        """One audio per sentence. The first continues before where the engine can; None starts afresh."""
+    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[Audio, bool]]:
+        """The sentences' audio in parts, each with whether it ends its sentence.
+
+        The first sentence continues before where the engine can; None starts afresh."""
 
 
 def import_kokoro() -> Callable[[], Engine]:
@@ -93,43 +95,71 @@ def sentence_spans(text: str) -> list[Span]:
     return spans
 
 
-def stretch(audio: Audio, speed: float) -> Audio:
-    if speed == 1.0:
-        return audio
-    n = int(len(audio) / speed)
-    if min(n, len(audio)) < WINDOW:
-        return np.pad(audio, (0, max(0, n - len(audio))))[:n]
-    hop = WINDOW // 2
-    window = np.hanning(WINDOW).astype(np.float32)
-    out = np.zeros(n, np.float32)
-    weight = np.zeros(n, np.float32)
-    last = len(audio) - WINDOW
-    frames = [(k, min(int(k * speed), last)) for k in range(0, n - WINDOW, hop)] + [(n - WINDOW, last)]
-    previous = 0
-    for k, p in frames:
+class Stretcher:
+    """Changes the speed of one sentence, whose audio arrives in parts, and keeps its pitch."""
+
+    def __init__(self, speed: float) -> None:
+        self.speed = speed
+        self.audio = self.out = self.weight = EMPTY_AUDIO
+        self.window = np.hanning(WINDOW).astype(np.float32)
+        self.next_frame = self.previous = self.emitted = 0
+
+    def push(self, part: Audio, ends: bool) -> Audio:
+        if self.speed == 1.0:
+            return part
+        self.audio = np.concatenate([self.audio, part])
+        n = int(len(self.audio) / self.speed)
+        if ends and min(n, len(self.audio)) < WINDOW:
+            return np.pad(self.audio, (0, max(0, n - len(self.audio))))[:n]
+        last = len(self.audio) - WINDOW
+        grow = (0, n - len(self.out))
+        self.out, self.weight = np.pad(self.out, grow), np.pad(self.weight, grow)
+        while self.next_frame < n - WINDOW and (
+            ends or max(int(self.next_frame * self.speed) + SEARCH, self.previous + WINDOW // 2) <= last
+        ):
+            self._add(self.next_frame, min(int(self.next_frame * self.speed), last), last)
+            self.next_frame += WINDOW // 2
+        if ends:
+            self._add(n - WINDOW, last, last)
+        # A later frame can still overlap everything from the latest frame's start on.
+        ready = n if ends else max(0, self.next_frame - WINDOW // 2)
+        weight = np.maximum(self.weight[self.emitted : ready], 1e-3)
+        out: Audio = np.divide(self.out[self.emitted : ready], weight, dtype=np.float32)
+        self.emitted = ready
+        return out
+
+    def _add(self, k: int, p: int, last: int) -> None:
         if k and SEARCH <= p < last:
-            target = audio[previous + hop : previous + hop + WINDOW]
-            region = audio[p - SEARCH : p + SEARCH + WINDOW]
+            target = self.audio[self.previous + WINDOW // 2 :][:WINDOW]
+            region = self.audio[p - SEARCH : p + SEARCH + WINDOW]
             p = min(p + int(np.argmax(np.correlate(region, target, "valid"))) - SEARCH, last)
-        out[k : k + WINDOW] += audio[p : p + WINDOW] * window
-        weight[k : k + WINDOW] += window
-        previous = p
-    out /= np.maximum(weight, 1e-3)
-    return out
+        self.out[k : k + WINDOW] += self.audio[p : p + WINDOW] * self.window
+        self.weight[k : k + WINDOW] += self.window
+        self.previous = p
+
+
+class Speech:
+    """One sentence's audio, playable while it is still being synthesized."""
+
+    def __init__(self) -> None:
+        self.parts: list[Audio] = []
+        self.done = self.failed = False
+
+    def samples(self) -> int:
+        return sum(len(part) for part in self.parts)
 
 
 def locate(
-    t: int, origin: int, spans: Sequence[Span], starts: dict[int, int], chunks: Sequence[Audio | None], speed: float
+    t: int, origin: int, spans: Sequence[Span], starts: dict[int, int], ends: dict[int, int]
 ) -> tuple[float, Highlight]:
     for j in range(origin, len(spans)):
-        start = starts.get(j)
+        start, end = starts.get(j), ends.get(j)
         if start is None or t < start:
             return j, None
-        chunk = chunks[j]
-        assert chunk is not None
-        duration = int(len(chunk) / speed) * Gst.SECOND // SAMPLE_RATE
-        if t < start + duration:
-            return j + (t - start) / duration, spans[j]
+        if end is None:
+            return j, spans[j]
+        if t < end:
+            return j + (t - start) / (end - start), spans[j]
     return len(spans), None
 
 
@@ -137,13 +167,15 @@ class Player:
     def __init__(self, engine: Engine, text: str, sentence: int, speed: float, on_done: Callable[[str | None], None]) -> None:
         self.engine, self.text, self.speed, self.on_done = engine, text, speed, on_done
         self.spans = sentence_spans(text)
-        self.chunks: list[Audio | None] = [None] * len(self.spans)
+        self.speeches: list[Speech | None] = [None] * len(self.spans)
         self.lock = threading.Lock()
         self.synthesizing = threading.Lock()
         self.generation = 0
         self.playing = self.done = False
-        self.origin = self.next_push = self.pushed_ns = 0
+        self.origin = self.next_push = self.next_part = self.pushed_ns = 0
+        self.stretcher = Stretcher(speed)
         self.starts: dict[int, int] = {}
+        self.ends: dict[int, int] = {}
         pipeline = Gst.parse_launch(
             "appsrc name=src format=time block=true max-bytes=%d"
             " ! audio/x-raw,format=F32LE,rate=%d,channels=1,layout=interleaved"
@@ -167,9 +199,10 @@ class Player:
         self.pipeline.set_state(Gst.State.NULL)
         with self.lock:
             self.generation += 1
-            self.chunks = [None if c is EMPTY_AUDIO else c for c in self.chunks]
+            self.speeches = [None if s and s.failed else s for s in self.speeches]
             self.origin = self.next_push = max(0, min(sentence, len(self.spans) - 1))
-            self.starts = {}
+            self.next_part = 0
+            self.starts, self.ends = {}, {}
             self.pushed_ns = 0
             self.done = False
         threading.Thread(target=self._synthesize, args=(self.origin, self.generation), daemon=True).start()
@@ -181,29 +214,37 @@ class Player:
         sentence = int(self.position()[0])
         with self.lock:
             self.speed = speed
-            self.starts = {}
+            self.starts, self.ends = {}, {}
         if not self.done:
             self.seek(sentence)
 
     def _synthesize(self, start: int, generation: int) -> None:
         sentences = [self.text[a:b] for a, b in self.spans]
         with self.synthesizing:
-            chunks = None
+            parts = None
             for j in range(start, len(sentences)):
                 if generation != self.generation:
                     return
-                if self.chunks[j] is not None:
-                    chunks = None
+                if self.speeches[j] is not None:
+                    parts = None
                     continue
-                if chunks is None:
-                    chunks = self.engine.read(sentences[j - 1] if j > start else None, sentences[j:])
+                if parts is None:
+                    parts = self.engine.read(sentences[j - 1] if j > start else None, sentences[j:])
+                speech = Speech()
+                with self.lock:
+                    self.speeches[j] = speech
                 try:
-                    chunk = np.pad(next(chunks), (0, self._pause_after(j)))
+                    while not speech.done:
+                        part, ends = next(parts)
+                        with self.lock:
+                            speech.parts.append(np.pad(part, (0, self._pause_after(j) if ends else 0)))
+                            speech.done = ends
                 except Exception:
                     traceback.print_exc()
-                    chunk, chunks = EMPTY_AUDIO, None
-                with self.lock:
-                    self.chunks[j] = chunk
+                    parts = None
+                    with self.lock:
+                        speech.parts.append(EMPTY_AUDIO)
+                        speech.done = speech.failed = True
 
     def _pause_after(self, sentence: int) -> int:
         return PARAGRAPH_PAUSE if BLANK_LINE.match(self.text, self.spans[sentence][1]) else 0
@@ -215,13 +256,26 @@ class Player:
                 if self.next_push >= len(self.spans):
                     self.src.emit("end-of-stream")
                     return
-                chunk = self.chunks[self.next_push]
-                if chunk is None:
+                speech = self.speeches[self.next_push]
+                # Playback starts on a whole sentence: that is the head start the next one is synthesized in.
+                if (
+                    speech is None
+                    or self.next_part == len(speech.parts)
+                    or (self.next_push == self.origin and not speech.done)
+                ):
                     data = SILENCE
-                else:
-                    data = stretch(chunk, self.speed).tobytes()
+                    break
+                if self.next_part == 0:
                     self.starts[self.next_push] = self.pushed_ns
+                    self.stretcher = Stretcher(self.speed)
+                part = speech.parts[self.next_part]
+                self.next_part += 1
+                ends = speech.done and self.next_part == len(speech.parts)
+                data = self.stretcher.push(part, ends).tobytes()
+                if ends:
+                    self.ends[self.next_push] = self.pushed_ns + len(data) // 4 * Gst.SECOND // SAMPLE_RATE
                     self.next_push += 1
+                    self.next_part = 0
             buf = Gst.Buffer.new_wrapped(data)
             buf.pts = self.pushed_ns
             buf.duration = len(data) // 4 * Gst.SECOND // SAMPLE_RATE
@@ -259,7 +313,7 @@ class Player:
     def position(self) -> tuple[float, Highlight]:
         ok, t = self.pipeline.query_position(Gst.Format.TIME)
         with self.lock:
-            return locate(t if ok else 0, self.origin, self.spans, self.starts, self.chunks, self.speed)
+            return locate(t if ok else 0, self.origin, self.spans, self.starts, self.ends)
 
 
 class Window(Gtk.ApplicationWindow):
