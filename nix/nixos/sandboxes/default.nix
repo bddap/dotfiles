@@ -185,7 +185,7 @@ in
             module = { pkgs, ... }: {
               imports = [ base ];
               virtualisation.memorySize = 8192;
-              environment.systemPackages = [ pkgs.bddap.codex ];
+              environment.systemPackages = [ pkgs.codex ];
             };
           };
           claude = {

@@ -1,12 +1,12 @@
 // tmux-faithful keybinds. zellij's stock config binds many Ctrl/Alt chords
-// GLOBALLY, stealing keys (Ctrl-p/n/f/t/h/s/o/…) the shell wants. tmux binds
+// GLOBALLY, stealing keys (Ctrl-p/n/t/h/s/o/…) the shell wants. tmux binds
 // nothing globally except its prefix, so we clear EVERYTHING (clear-defaults=true)
 // and rebind only the prefix globally; every other Ctrl/Alt key falls through to
 // the running program, like tmux.
 keybinds clear-defaults=true {
     // The one and only global capture: tmux's prefix `C-\` (.tmux.conf:
     // `set -g prefix "C-\\"`). Excluded inside tmux mode (so the same chord there
-    // is free to send-prefix) and inside the text-entry sub-modes scroll/renametab
+    // is free to send-prefix) and inside the sub-modes scroll/renametab
     // (so it doesn't yank you out of them mid-scroll / mid-rename).
     shared_except "tmux" "scroll" "renametab" {
         bind "Ctrl \\" { SwitchToMode "tmux"; }

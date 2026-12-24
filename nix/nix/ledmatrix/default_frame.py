@@ -18,9 +18,9 @@ rng, names)` returns one such function that switches between the named animation
 This is ordinary Python run by the daemon, with its full access; `psutil` is importable.
 `frame` runs on the daemon's draw loop, so it should return quickly: for a CPU meter use
 `psutil.cpu_percent(interval=None)`, not a blocking interval, and set FPS low.
-When the file changes the daemon loads it and calls `frame` once; if that fails, or a
-later call raises or returns the wrong shape, it keeps drawing with the last version that
-worked and logs the error (`journalctl --user -u ledmatrixd`).
+When the file changes the daemon loads it and calls `frame` once; if that fails, it keeps
+drawing with the last version that worked. If a later call raises or returns the wrong
+shape, the last image stays up. Either error is logged (`journalctl --user -u ledmatrixd`).
 """
 
 import random

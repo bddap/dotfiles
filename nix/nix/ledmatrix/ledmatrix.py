@@ -105,9 +105,8 @@ def ports(transport: Transport, sysfs: str = "/sys") -> list[str]:
 
 
 def candidates(sysfs: str = "/sys") -> list[tuple[str, Transport]]:
-    """MIDI first: the active session's user may open the raw MIDI node, while the serial
-    port is its group's. The stock firmware has no MIDI port, so finding one identifies
-    this firmware."""
+    """MIDI first: the stock firmware has no MIDI port, so finding one identifies this
+    firmware."""
     return [(path, t) for t in (MIDI, SERIAL) for path in ports(t, sysfs)]
 
 

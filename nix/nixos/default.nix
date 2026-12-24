@@ -24,8 +24,7 @@ in {
   boot = {
     loader.systemd-boot.enable = true;
 
-    # CVE-2026-31431 (algif_aead): default linux_6_12 has no backport yet.
-    # Pin to 6.18 LTS, which carries the fix from 6.18.22 onward.
+    # CVE-2026-31431 (algif_aead): 6.18 LTS carries the fix from 6.18.22 onward.
     kernelPackages = pkgs.linuxPackages_6_18;
   };
 
@@ -131,7 +130,7 @@ in {
 
   environment.systemPackages = [ ]; # use home-manager instead
 
-  # Tried this, too much effort so gnome is manually configured for now
+  # Tried declaring these, too much effort, so they are set by hand
   # [org/gnome/desktop/input-sources]
   # xkb-options=['terminate:ctrl_alt_bksp']
   # [org/gnome/desktop/wm/keybindings]

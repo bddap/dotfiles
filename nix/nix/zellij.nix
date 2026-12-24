@@ -1,5 +1,5 @@
 # The patched zellij + the zellij-spiral plugin wasm, as plain derivations, so
-# `./home-manager build` produces both with no flakes and no build-on-launch.
+# `./home-manager-build` produces both with no flakes and no build-on-launch.
 # `zellij` (the fork) goes on PATH — it adds the pane-slot-binding API the spiral
 # needs, which stock zellij lacks. The wasm store path is what the config loads.
 #
@@ -14,8 +14,8 @@ let
     overlays = [ (import sources.rust-overlay) ];
   };
 
-  # zellij plugins are WASI modules; the stock pinned rustc ships only
-  # wasm32-unknown-unknown, so pull a toolchain carrying the wasm32-wasip1 std.
+  # zellij plugins are WASI modules; the stock pinned rustc lacks the
+  # wasm32-wasip1 std, so pull a toolchain carrying it.
   rustWasm = pkgs.rust-bin.stable.latest.default.override {
     targets = [ "wasm32-wasip1" ];
   };
@@ -61,13 +61,12 @@ let
     doCheck = false;
   };
 
-  # Reuse nixpkgs' whole zellij build (protoc, embedded assets, plugin bundling,
-  # manpage, completions); only repoint src + cargo deps at the fork.
+  # Reuse nixpkgs' whole zellij build (manpage, completions); only repoint src +
+  # cargo deps at the fork.
   #
   # cargoDeps is passed directly, not via an overridden cargoHash: buildRustPackage
   # reads cargoHash from the raw function argument, which overrideAttrs (a fixpoint
   # over the result) can't reach — so an overridden cargoHash is silently ignored.
-  # A prebuilt cargoDeps takes the recipe's `cargoDeps != null` branch instead.
   zellij-forked-unwrapped = pkgs.zellij-unwrapped.overrideAttrs (_: {
     version = "0.45.0-pane-slot-binding";
     src = forkSrc;
@@ -76,8 +75,8 @@ let
       src = forkSrc;
       hash = "sha256-PLHoJcjyjd1jX/ZPf/Mh6n5VEQ2/Q4RZrZShm8yAeDM=";
     };
-    # Our version string carries the fork suffix; the upstream --version check
-    # expects a plain semver, so skip it.
+    # Our version string carries the fork suffix, which `zellij --version` lacks,
+    # so the upstream version check would fail.
     doInstallCheck = false;
   });
 in {

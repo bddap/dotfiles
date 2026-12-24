@@ -6,7 +6,7 @@ let
       inherit hash;
     };
 
-  # velvet_tts imports llama-cpp and huggingface-hub at package import; the removed packages serve only its voice designer and text normalizer, which tts-read never calls.
+  # velvet_tts imports llama-cpp and huggingface-hub at package import; the removed packages serve only its voice designer, text normalizer and 48 kHz enhancer, which tts-read never calls.
   velvet-tts = ps:
     ps.buildPythonPackage {
       pname = "velvet-tts";

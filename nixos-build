@@ -11,7 +11,6 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # NIX_PATH and channels are gross, we ignore them and build up channels of our own
-# we only need to do this because home-manager assumes certain channels are present
 unset NIX_PATH
 NIX_PATH="$(cat "$(nix-build --no-out-link -E '(import ./nix/nix {}).bddap.shitty-nixpath')")"
 export NIX_PATH

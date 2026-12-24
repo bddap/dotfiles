@@ -132,6 +132,6 @@ if [ -f "$HOME/miniconda3/bin/conda" ]
 end
 
 # The next line updates PATH for the Google Cloud SDK.
-if [ -f '$HOME/Downloads/google-cloud-sdk/path.fish.inc' ]; . '$HOME/Downloads/google-cloud-sdk/path.fish.inc'; end
+if [ -f "$HOME/Downloads/google-cloud-sdk/path.fish.inc" ]; . "$HOME/Downloads/google-cloud-sdk/path.fish.inc"; end
 
 set -x FZF_DEFAULT_OPTS --color=16
