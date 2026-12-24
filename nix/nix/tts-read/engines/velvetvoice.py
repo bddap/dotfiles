@@ -4,7 +4,7 @@ from numpy.typing import NDArray
 from velvet_tts import VelvetTTS
 
 
-class Engine:
+class VelvetVoice:
     def __init__(self) -> None:
         self.tts = VelvetTTS(device="cpu", bundle="@bundle@", voice="anna", cpu_threads=torch.get_num_threads())
         self.sample_rate: int = self.tts.stream_sample_rate

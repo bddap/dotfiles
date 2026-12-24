@@ -7,7 +7,7 @@ REPO = "hexgrad/Kokoro-82M"
 VOICE = "@voice@"
 
 
-class Engine:
+class Kokoro:
     sample_rate = 24000
 
     def __init__(self) -> None:
