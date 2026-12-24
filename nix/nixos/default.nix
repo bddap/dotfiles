@@ -130,16 +130,6 @@ in {
 
   environment.systemPackages = [ ]; # use home-manager instead
 
-  # Tried declaring these, too much effort, so they are set by hand
-  # [org/gnome/desktop/input-sources]
-  # xkb-options=['terminate:ctrl_alt_bksp']
-  # [org/gnome/desktop/wm/keybindings]
-  # toggle-fullscreen=['<Control><Super>f']
-  # [org/gnome/nautilus/preferences]
-  # migrated-gtk-settings=true
-  # [org/gtk/gtk4/settings/file-chooser]
-  # show-hidden=true
-
   services.openssh = {
     enable = true;
     settings.PasswordAuthentication = false;
