@@ -77,6 +77,8 @@ in {
 
   services.displayManager.gdm.enable = true;
   services.desktopManager.gnome.enable = true;
+  # GNOME suspends on a power-key tap only while its session handles the key; logind's default, poweroff, applies otherwise.
+  services.logind.settings.Login.HandlePowerKey = "suspend";
 
   # Swap left alt and left ctrl everywhere (console, X, GNOME Wayland) at the
   # evdev level, so no per-desktop or per-user setup is needed.
