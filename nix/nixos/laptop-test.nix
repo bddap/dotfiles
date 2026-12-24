@@ -8,7 +8,10 @@ let
       ./nvidia.nix
       ./steam.nix
       ./ledmatrix.nix
+      ./suspend-then-hibernate.nix
     ];
+    boot.initrd.luks.devices.swap.device = "/dev/disk/by-partlabel/swap";
+    swapDevices = [ { device = "/dev/mapper/swap"; } ];
     fileSystems."/" = { device = "/dev/disk/by-label/root"; fsType = "ext4"; };
   };
   laptop = import "${pkgs.path}/nixos" { configuration.imports = [ ./default.nix local ]; };
