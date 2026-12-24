@@ -4,6 +4,7 @@ let
   checkPython = python3.withPackages (ps: [ ps.mypy ]);
   firmware = bddap.ledmatrix-firmware;
   firmwareSrc = bddap.sources.ledmatrix-firmware;
+  firmwareVersion = (builtins.fromTOML (builtins.readFile "${firmwareSrc}/Cargo.toml")).workspace.package.version;
 in stdenv.mkDerivation {
   pname = "ledmatrix";
   version = firmware.version;
@@ -13,6 +14,7 @@ in stdenv.mkDerivation {
     substituteInPlace ledmatrixd.py ledmatrix_flash.py \
       --replace-fail "#!/usr/bin/env python3" "#!${python}/bin/python3 -sE"
     substituteInPlace ledmatrix_flash.py --replace-fail @uf2@ ${firmware}/ledmatrix.uf2
+    substituteInPlace ledmatrix.py --replace-fail @firmware_version@ ${firmwareVersion}
     cp ${firmwareSrc}/examples/animate.py .
   '';
 

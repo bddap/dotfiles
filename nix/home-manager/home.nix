@@ -32,7 +32,6 @@ in { lib, ... }: {
     spotify
     telegram-desktop
     bddap.tts-read
-    bddap.ledmatrix
     vlc
     xclip
     zoom-us
@@ -53,19 +52,6 @@ in { lib, ... }: {
     };
     Service = {
       ExecStart = "${pkgs.bddap.tts-read}/bin/tts-read --gapplication-service";
-      Restart = "on-failure";
-    };
-    Install.WantedBy = [ "graphical-session.target" ];
-  };
-
-  systemd.user.services.ledmatrixd = {
-    Unit = {
-      Description = "Draw ledmatrix/frame.py from the XDG config dir on the LED Matrix";
-      PartOf = [ "graphical-session.target" ];
-      After = [ "graphical-session.target" ];
-    };
-    Service = {
-      ExecStart = "${pkgs.bddap.ledmatrix}/bin/ledmatrixd";
       Restart = "on-failure";
     };
     Install.WantedBy = [ "graphical-session.target" ];

@@ -3,10 +3,10 @@
 the animations of the firmware's examples/animate.py. Copy this file there as a starting
 point; the daemon picks up every save, and removing the file brings these back.
 
-The daemon calls `frame(t)` FPS times a second (30 if this file sets no FPS), `t` being
-seconds (a float) since the daemon started, which keeps counting across reloads. It draws
-what `frame` returns: 34 rows (top to bottom) of 9 numbers (left to right), each from 0.0
-(off) to 1.0 (full) in perceived lightness, so 0.5 looks half as bright as 1.0. Values
+The daemon calls `frame(t)` FPS times a second (`animate.FPS` if this file sets none), `t`
+being seconds (a float) since the daemon started, which keeps counting across reloads. It
+draws what `frame` returns: 34 rows (top to bottom) of 9 numbers (left to right), each from
+0.0 (off) to 1.0 (full) in perceived lightness, so 0.5 looks half as bright as 1.0. Values
 outside that range are clamped. When the result is the same image as the last one, nothing
 is sent.
 
@@ -27,7 +27,6 @@ import random
 
 import animate
 
-FPS = 30
 SWITCH_EVERY = 60.0
 
 rotation = animate.show(SWITCH_EVERY, random.Random())
