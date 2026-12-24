@@ -6,7 +6,7 @@ import sys
 import threading
 import traceback
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -23,7 +23,9 @@ SAMPLE_RATE = 24000
 DEFAULT_SPEED = 2.0
 THREADS = max(1, min(8, (os.cpu_count() or 2) // 2))
 APP_ID = "app.tts_read"
+PARAGRAPH_PAUSE = SAMPLE_RATE * 35 // 100
 SILENCE = bytes(SAMPLE_RATE // 20 * 4)
+BLANK_LINE = re.compile(r"\s*?\n\s*?\n")
 WINDOW = SAMPLE_RATE * 30 // 1000
 SEARCH = SAMPLE_RATE * 10 // 1000
 
@@ -37,7 +39,8 @@ EMPTY_AUDIO: Audio = np.zeros(0, np.float32)
 class Engine(Protocol):
     sample_rate: int
 
-    def synth(self, text: str) -> Audio: ...
+    def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[Audio]:
+        """One audio per sentence. The first continues before where the engine can; None starts afresh."""
 
 
 def import_kokoro() -> Callable[[], Engine]:
@@ -136,6 +139,7 @@ class Player:
         self.spans = sentence_spans(text)
         self.chunks: list[Audio | None] = [None] * len(self.spans)
         self.lock = threading.Lock()
+        self.synthesizing = threading.Lock()
         self.generation = 0
         self.playing = self.done = False
         self.origin = self.next_push = self.pushed_ns = 0
@@ -182,22 +186,27 @@ class Player:
             self.seek(sentence)
 
     def _synthesize(self, start: int, generation: int) -> None:
-        for j in range(start, len(self.spans)):
-            with self.lock:
+        sentences = [self.text[a:b] for a, b in self.spans]
+        with self.synthesizing:
+            chunks = None
+            for j in range(start, len(sentences)):
                 if generation != self.generation:
                     return
                 if self.chunks[j] is not None:
+                    chunks = None
                     continue
-                a, b = self.spans[j]
-            try:
-                chunk = self.engine.synth(self.text[a:b])
-            except Exception:
-                traceback.print_exc()
-                chunk = EMPTY_AUDIO
-            with self.lock:
-                if generation != self.generation:
-                    return
-                self.chunks[j] = chunk
+                if chunks is None:
+                    chunks = self.engine.read(sentences[j - 1] if j > start else None, sentences[j:])
+                try:
+                    chunk = np.pad(next(chunks), (0, self._pause_after(j)))
+                except Exception:
+                    traceback.print_exc()
+                    chunk, chunks = EMPTY_AUDIO, None
+                with self.lock:
+                    self.chunks[j] = chunk
+
+    def _pause_after(self, sentence: int) -> int:
+        return PARAGRAPH_PAUSE if BLANK_LINE.match(self.text, self.spans[sentence][1]) else 0
 
     def _pump(self, src: Gst.Element, length: int) -> None:
         with self.lock:
