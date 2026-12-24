@@ -257,6 +257,18 @@ class Synthesis(unittest.TestCase):
         [resumed] = sentences_of(engine.read(before, [sentence]))
         self.assertEqual(len(following), len(resumed))
 
+    def test_velvetvoice_retries_a_failed_sentence_afresh(self) -> None:
+        engine = self.engines["VelvetVoice"]
+        assert isinstance(engine, VelvetVoice)
+        runtime = engine.tts._runtime(1)
+        list(engine.read(None, ["One."]))
+        with mock.patch.object(runtime, "step", side_effect=RuntimeError("expected by the test")):
+            with self.assertRaises(RuntimeError):
+                list(engine.read("One.", ["Two."]))
+        with mock.patch.object(runtime, "prefill", wraps=runtime.prefill) as prefill:
+            list(engine.read("One.", ["Two."]))
+        self.assertEqual([call.args[0][0].strip() for call in prefill.call_args_list], ["Two."])
+
     def test_velvetvoice_replays_context_in_blocks_as_it_does_frame_by_frame(self) -> None:
         engine = self.engines["VelvetVoice"]
         assert isinstance(engine, VelvetVoice)
@@ -265,7 +277,7 @@ class Synthesis(unittest.TestCase):
             with mock.patch.object(velvetvoice, "REPLAY_FRAMES", frames):
                 list(engine.read(None, ["The harbor was quiet.", "Fog."]))
             assert engine.last is not None
-            seen.append(engine.last[2])
+            seen.append(engine.last.latents)
         self.assertEqual(seen[0].shape, seen[1].shape)
         self.assertLess(float((seen[0] - seen[1]).abs().max()), 0.05)
 

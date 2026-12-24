@@ -1,4 +1,5 @@
 from collections.abc import Generator, Iterator, Sequence
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -11,6 +12,13 @@ CODEC_CONTEXT_FRAMES = 16
 REPLAY_FRAMES = 8
 QUIET = 0.01
 LEAD = 24000 * 3 // 10
+SENTENCE_END = np.zeros(0, np.float32), True
+
+
+class Spoken(NamedTuple):
+    sentence: str
+    piece: str
+    latents: torch.Tensor
 
 
 class VelvetVoice:
@@ -18,23 +26,25 @@ class VelvetVoice:
         # Capacity holds the voice, two pieces of text and the audio of both.
         self.tts = VelvetTTS(device="cpu", bundle="@bundle@", voice="anna", capacity=1024, cpu_threads=torch.get_num_threads())
         self.sample_rate: int = self.tts.stream_sample_rate
-        self.last: tuple[str, str, torch.Tensor] | None = None
+        self.last: Spoken | None = None
 
     @torch.no_grad()
     def read(self, before: str | None, sentences: Sequence[str]) -> Iterator[tuple[NDArray[np.float32], bool]]:
         for sentence in sentences:
             with self.tts._lock:
-                said, latents = "", torch.empty(1, 0, self.tts.model.flow_lm.ldim)
-                if self.last and self.last[0] == before:
-                    _, said, latents = self.last
-                self.last = None
-                for piece in self.tts._split(sentence):
-                    latents = yield from self._continue(said, latents, piece)
-                    said = piece
-                self.last = sentence, said, latents
-            # The reader may stop at a sentence's end, so its last part follows the context it leaves behind.
-            yield np.zeros(0, np.float32), True
+                yield from self._speak(before, sentence)
+            yield SENTENCE_END
             before = sentence
+
+    def _speak(self, before: str | None, sentence: str) -> Iterator[tuple[NDArray[np.float32], bool]]:
+        said, latents = "", torch.empty(1, 0, self.tts.model.flow_lm.ldim)
+        if self.last and self.last.sentence == before:
+            said, latents = self.last.piece, self.last.latents
+        self.last = None
+        for piece in self.tts._split(sentence):
+            latents = yield from self._continue(said, latents, piece)
+            said = piece
+        self.last = Spoken(sentence, said, latents)
 
     def _continue(
         self, said: str, context: torch.Tensor, piece: str
